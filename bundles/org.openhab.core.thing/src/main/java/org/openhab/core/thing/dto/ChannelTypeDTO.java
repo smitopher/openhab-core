@@ -21,6 +21,7 @@ import org.openhab.core.config.core.dto.ConfigDescriptionParameterDTO;
 import org.openhab.core.config.core.dto.ConfigDescriptionParameterGroupDTO;
 import org.openhab.core.thing.type.ChannelKind;
 import org.openhab.core.types.CommandDescription;
+import org.openhab.core.types.EventDescription;
 import org.openhab.core.types.StateDescription;
 
 import io.swagger.v3.oas.annotations.media.Schema;
@@ -30,6 +31,7 @@ import io.swagger.v3.oas.annotations.media.Schema;
  *
  * @author Chris Jackson - Initial contribution
  * @author Mark Herwege - added unit hint
+ * @author Christopher Smit - added event description
  */
 @Schema(name = "ChannelType")
 @NonNullByDefault
@@ -55,17 +57,19 @@ public class ChannelTypeDTO {
     @Schema(requiredMode = Schema.RequiredMode.REQUIRED)
     public boolean advanced;
     public @Nullable CommandDescription commandDescription;
+    public @Nullable EventDescription event;
 
     // do not remove - needed by GSON
     public ChannelTypeDTO() {
-        this("", "", null, null, null, null, ChannelKind.STATE, List.of(), List.of(), null, Set.of(), false, null);
+        this("", "", null, null, null, null, ChannelKind.STATE, List.of(), List.of(), null, Set.of(), false, null,
+                null);
     }
 
     public ChannelTypeDTO(String uid, String label, @Nullable String description, @Nullable String category,
             @Nullable String itemType, @Nullable String unitHint, ChannelKind kind,
             List<ConfigDescriptionParameterDTO> parameters, List<ConfigDescriptionParameterGroupDTO> parameterGroups,
             @Nullable StateDescription stateDescription, Set<String> tags, boolean advanced,
-            @Nullable CommandDescription commandDescription) {
+            @Nullable CommandDescription commandDescription, @Nullable EventDescription event) {
         this.UID = uid;
         this.label = label;
         this.description = description;
@@ -79,5 +83,6 @@ public class ChannelTypeDTO {
         this.unitHint = unitHint;
         this.advanced = advanced;
         this.commandDescription = commandDescription;
+        this.event = event;
     }
 }
