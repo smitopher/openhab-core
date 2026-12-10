@@ -496,6 +496,33 @@ public class ThingManagerOSGiJavaTest extends JavaOSGiTest {
     }
 
     @Test
+    public void testInitializeWithVariableReferenceOnNumberParameter() {
+        registerThingHandlerFactory(THING_TYPE_UID, thing -> new BaseThingHandler(thing) {
+            @Override
+            public void handleCommand(ChannelUID channelUID, Command command) {
+            }
+
+            @Override
+            public void initialize() {
+                updateStatus(ThingStatus.ONLINE);
+            }
+        });
+
+        ConfigDescriptionProvider mockConfigDescriptionProvider = mock(ConfigDescriptionProvider.class);
+        ConfigDescriptionParameter parameter = ConfigDescriptionParameterBuilder.create(CONFIG_PARAM_NAME, Type.INTEGER)
+                .withRequired(true).withMinimum(BigDecimal.ONE).build();
+        registerService(mockConfigDescriptionProvider, ConfigDescriptionProvider.class.getName());
+        when(mockConfigDescriptionProvider.getConfigDescription(eq(configDescriptionThing), any()))
+                .thenReturn(ConfigDescriptionBuilder.create(configDescriptionThing).withParameter(parameter).build());
+        when(mockConfigDescriptionProvider.getConfigDescription(eq(configDescriptionChannel), any()))
+                .thenReturn(ConfigDescriptionBuilder.create(configDescriptionChannel).withParameter(parameter).build());
+
+        // the value of a reference is known only after resolution, so the minimum does not block initialization
+        assertThingStatus(Map.of(CONFIG_PARAM_NAME, "${ENV:PORT}"), Map.of(CONFIG_PARAM_NAME, "${SECRET:port}"),
+                ThingStatus.ONLINE, ThingStatusDetail.NONE);
+    }
+
+    @Test
     public void testChildHandlerInitializedReplacedUnitializedThing() {
         Semaphore childHandlerInitializedSemaphore = new Semaphore(1);
         Semaphore thingUpdatedSemapthore = new Semaphore(1);

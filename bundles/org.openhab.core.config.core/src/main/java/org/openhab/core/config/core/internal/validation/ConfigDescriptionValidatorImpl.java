@@ -29,6 +29,7 @@ import org.openhab.core.config.core.Configuration;
 import org.openhab.core.config.core.validation.ConfigDescriptionValidator;
 import org.openhab.core.config.core.validation.ConfigValidationException;
 import org.openhab.core.config.core.validation.ConfigValidationMessage;
+import org.openhab.core.config.core.variable.VariableReferences;
 import org.openhab.core.i18n.TranslationProvider;
 import org.osgi.framework.BundleContext;
 import org.osgi.service.component.annotations.Activate;
@@ -45,6 +46,7 @@ import org.slf4j.LoggerFactory;
  *
  * @author Thomas Höfer - Initial contribution
  * @author Chris Jackson - Handle checks on multiple selection parameters
+ * @author Christopher Smith - Skip type checks for variable references
  */
 @Component
 @NonNullByDefault
@@ -85,8 +87,18 @@ public final class ConfigDescriptionValidatorImpl implements ConfigDescriptionVa
      * @throws NullPointerException if given config description URI or configuration parameters are null
      */
     @Override
-    @SuppressWarnings({ "unchecked", "null" })
     public void validate(Map<String, Object> configurationParameters, URI configDescriptionURI) {
+        validate(configurationParameters, configDescriptionURI, false);
+    }
+
+    @Override
+    public void validateUnresolved(Map<String, Object> configurationParameters, URI configDescriptionURI) {
+        validate(configurationParameters, configDescriptionURI, true);
+    }
+
+    @SuppressWarnings({ "unchecked", "null" })
+    private void validate(Map<String, Object> configurationParameters, URI configDescriptionURI,
+            boolean allowReferences) {
         Objects.requireNonNull(configurationParameters, "Configuration parameters must not be null");
         Objects.requireNonNull(configDescriptionURI, "Config description URI must not be null");
 
@@ -118,14 +130,15 @@ public final class ConfigDescriptionValidatorImpl implements ConfigDescriptionVa
                 }
                 // Perform validation on each value in the list separately
                 for (Object value : values) {
-                    ConfigValidationMessage message = validateParameter(configDescriptionParameter, value);
+                    ConfigValidationMessage message = validateParameter(configDescriptionParameter, value,
+                            allowReferences);
                     if (message != null) {
                         configDescriptionValidationMessages.add(message);
                     }
                 }
             } else {
                 ConfigValidationMessage message = validateParameter(configDescriptionParameter,
-                        configurationParameters.get(key));
+                        configurationParameters.get(key), allowReferences);
                 if (message != null) {
                     configDescriptionValidationMessages.add(message);
                 }
@@ -143,12 +156,17 @@ public final class ConfigDescriptionValidatorImpl implements ConfigDescriptionVa
      *
      * @param configDescriptionParameter the corresponding config description parameter
      * @param value the actual value
+     * @param allowReferences whether a value that is one variable reference passes without further checks
      *
      * @return the {@link ConfigValidationMessage} if the given value is not valid for the config description parameter,
      *         otherwise null
      */
     private @Nullable ConfigValidationMessage validateParameter(ConfigDescriptionParameter configDescriptionParameter,
-            @Nullable Object value) {
+            @Nullable Object value, boolean allowReferences) {
+        if (allowReferences && VariableReferences.isReference(value)) {
+            // A reference is not null, so the required check passes. The other checks need the resolved value.
+            return null;
+        }
         for (ConfigDescriptionParameterValidator validator : VALIDATORS) {
             ConfigValidationMessage message = validator.validate(configDescriptionParameter, value);
             if (message != null) {
