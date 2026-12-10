@@ -34,6 +34,8 @@ import org.openhab.core.config.core.ConfigDescriptionParameter.Type;
 import org.openhab.core.config.core.internal.normalization.Normalizer;
 import org.openhab.core.config.core.internal.normalization.NormalizerFactory;
 import org.openhab.core.config.core.validation.ConfigDescriptionValidator;
+import org.openhab.core.config.core.variable.VariableReferences;
+import org.openhab.core.config.core.variable.VariableResolutionException;
 import org.osgi.framework.Constants;
 import org.osgi.service.component.ComponentConstants;
 import org.slf4j.LoggerFactory;
@@ -50,11 +52,13 @@ import org.slf4j.LoggerFactory;
  * @author Kai Kreuzer - Initial contribution
  * @author Thomas Höfer - Minor changes for type normalization based on config description
  * @author Florian Hotze - Add support for environment variable substitution in config values
+ * @author Christopher Smith - Deprecate variable substitution in favor of the ConfigurationResolver
  */
 @NonNullByDefault
 public class ConfigUtil {
 
     private static final Pattern DEFAULT_LIST_SPLITTER = Pattern.compile("(?<!\\\\),");
+    private static final String ENV_NAMESPACE = "ENV";
     private static final Pattern ENV_PATTERN = Pattern.compile("\\$\\{ENV:([^}]+)}");
 
     private static EnvProvider envProvider = System::getenv;
@@ -323,15 +327,26 @@ public class ConfigUtil {
      * Checks a string value for the variable patterns and resolves referenced variables.
      *
      * <p>
-     * Note: At the moment, only environment variables are supported.
+     * Note: Only environment variables are supported.
      * If no variable is referenced, the string value is returned as-is.
      * If a referenced variable fails to resolve, a {@link IllegalArgumentException} is thrown.
+     * A reference of another namespace that the framework resolves, such as <code>${SECRET:name}</code>, fails with
+     * {@link VariableResolutionException.Reason#NO_RESOLVER}, so that it never reaches a handler as text.
      *
      * @param value the value to resolve
      * @return the resolved value
      * @throws IllegalArgumentException if a variable fails to resolve
      */
     private static String resolveVariables(String value) throws IllegalArgumentException {
+        Matcher referenceMatcher = VariableReferences.REFERENCE_PATTERN.matcher(value);
+        while (referenceMatcher.find()) {
+            String namespace = referenceMatcher.group("namespace");
+            if (!ENV_NAMESPACE.equals(namespace)) {
+                throw new VariableResolutionException(VariableResolutionException.Reason.NO_RESOLVER, namespace,
+                        referenceMatcher.group("expression"));
+            }
+        }
+
         final Matcher matcher = ENV_PATTERN.matcher(value);
 
         return matcher.replaceAll(matchResult -> {
@@ -364,7 +379,11 @@ public class ConfigUtil {
      * @param value the value to resolve
      * @return the resolved value
      * @throws IllegalArgumentException if a variable fails to resolve
+     * @deprecated Use the {@link org.openhab.core.config.core.variable.ConfigurationResolver} service, which resolves
+     *             all reference namespaces. A
+     *             {@link org.openhab.core.config.core.Configuration} of a Thing is resolved by the framework.
      */
+    @Deprecated
     public static Object resolveVariables(Object value) throws IllegalArgumentException {
         if (value instanceof String stringValue) {
             return resolveVariables(stringValue);
@@ -389,7 +408,11 @@ public class ConfigUtil {
      * @param configuration the configuration to resolve variables in
      * @return the resolved configuration
      * @throws IllegalArgumentException if a variable fails to resolve
+     * @deprecated Use the {@link org.openhab.core.config.core.variable.ConfigurationResolver} service, which resolves
+     *             all reference namespaces. A
+     *             {@link org.openhab.core.config.core.Configuration} of a Thing is resolved by the framework.
      */
+    @Deprecated
     public static Map<String, @Nullable Object> resolveVariables(Map<String, @Nullable Object> configuration)
             throws IllegalArgumentException {
         final Map<String, @Nullable Object> resolvedProperties = new HashMap<>();
@@ -415,7 +438,11 @@ public class ConfigUtil {
      * @param configuration the configuration to resolve variables in
      * @return the resolved configuration
      * @throws IllegalArgumentException if a variable fails to resolve
+     * @deprecated Use the {@link org.openhab.core.config.core.variable.ConfigurationResolver} service, which resolves
+     *             all reference namespaces. A
+     *             {@link org.openhab.core.config.core.Configuration} of a Thing is resolved by the framework.
      */
+    @Deprecated
     public static Configuration resolveVariables(Configuration configuration) throws IllegalArgumentException {
         return new Configuration(resolveVariables(configuration.getProperties()));
     }
@@ -431,7 +458,11 @@ public class ConfigUtil {
      * @param configDescriptions the configuration descriptions that should be applied (must not be empty).
      * @return the normalized configuration
      * @throws IllegalArgumentException if a variable fails to refresh or the given config description is null
+     * @deprecated Use the {@link org.openhab.core.config.core.variable.ConfigurationResolver} service, which resolves
+     *             all reference namespaces. A
+     *             {@link org.openhab.core.config.core.Configuration} of a Thing is resolved by the framework.
      */
+    @Deprecated
     public static Configuration resolveVariablesAndNormalizeTypes(Configuration configuration,
             List<ConfigDescription> configDescriptions) throws IllegalArgumentException {
         final Map<String, @Nullable Object> resolvedConfiguration = resolveVariables(configuration.getProperties());

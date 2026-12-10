@@ -35,11 +35,14 @@ import org.junit.jupiter.api.parallel.Execution;
 import org.junit.jupiter.api.parallel.ExecutionMode;
 import org.junit.jupiter.api.parallel.ResourceAccessMode;
 import org.junit.jupiter.api.parallel.ResourceLock;
+import org.openhab.core.config.core.variable.VariableResolutionException;
 
 /**
  * @author Simon Kaufmann - Initial contribution
  * @author Florian Hotze - Add tests for env variable substitution
+ * @author Christopher Smith - Test that other reference namespaces are rejected
  */
+@SuppressWarnings("deprecation") // tests the deprecated variable substitution
 @Execution(ExecutionMode.SAME_THREAD) // Force sequential test execution to avoid multi-threaded access to
                                       // ConfigUtil::setEnvProvider
 @ResourceLock(value = "org.openhab.core.config.core.ConfigUtil", mode = ResourceAccessMode.READ_WRITE)
@@ -236,6 +239,17 @@ public class ConfigUtilTest {
         String path = mockEnv.get("PATH");
 
         assertEquals(hostname + ":" + path, ConfigUtil.resolveVariables("${ENV:HOSTNAME}:${ENV:PATH}"));
+    }
+
+    @Test
+    public void resolveVariablesRejectsOtherNamespaces() {
+        VariableResolutionException exception = assertThrows(VariableResolutionException.class,
+                () -> ConfigUtil.resolveVariables("prefix-${SECRET:openbao/token}"));
+
+        assertEquals(VariableResolutionException.Reason.NO_RESOLVER, exception.getReason());
+        assertEquals("SECRET", exception.getNamespace());
+        assertThrows(VariableResolutionException.class,
+                () -> ConfigUtil.resolveVariables(List.of("${ENV:HOSTNAME}", "${ENCRYPTED:openbao/abc}")));
     }
 
     @Test

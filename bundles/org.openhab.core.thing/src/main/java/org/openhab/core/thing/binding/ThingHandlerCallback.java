@@ -135,6 +135,7 @@ public interface ThingHandlerCallback {
      *             {@link VariableResolutionException}, which tells the reason.
      * @throws ConfigValidationException if the effective configuration does not match the configuration description
      */
+    @SuppressWarnings("deprecation")
     default Configuration resolveConfiguration(Thing thing, Configuration configuration) {
         Configuration resolved = ConfigUtil.resolveVariables(configuration);
         validateConfigurationParameters(thing, resolved.getProperties());
@@ -154,6 +155,7 @@ public interface ThingHandlerCallback {
      *             {@link VariableResolutionException}, which tells the reason.
      * @throws ConfigValidationException if the effective configuration does not match the configuration description
      */
+    @SuppressWarnings("deprecation")
     default Configuration resolveConfiguration(Channel channel, Configuration configuration) {
         Configuration resolved = ConfigUtil.resolveVariables(configuration);
         validateConfigurationParameters(channel, resolved.getProperties());

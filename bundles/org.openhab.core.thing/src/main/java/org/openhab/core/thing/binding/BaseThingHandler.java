@@ -12,12 +12,15 @@
  */
 package org.openhab.core.thing.binding;
 
+import java.util.Collection;
 import java.util.Collections;
 import java.util.HashMap;
 import java.util.Map;
 import java.util.Map.Entry;
 import java.util.Objects;
+import java.util.Optional;
 import java.util.concurrent.ScheduledExecutorService;
+import java.util.regex.Matcher;
 
 import org.eclipse.jdt.annotation.NonNullByDefault;
 import org.eclipse.jdt.annotation.Nullable;
@@ -26,6 +29,8 @@ import org.openhab.core.config.core.ConfigDescription;
 import org.openhab.core.config.core.ConfigUtil;
 import org.openhab.core.config.core.Configuration;
 import org.openhab.core.config.core.validation.ConfigValidationException;
+import org.openhab.core.config.core.variable.VariableReferences;
+import org.openhab.core.config.core.variable.VariableResolutionException;
 import org.openhab.core.thing.Bridge;
 import org.openhab.core.thing.Channel;
 import org.openhab.core.thing.ChannelUID;
@@ -65,11 +70,13 @@ import org.slf4j.LoggerFactory;
  * @author Jan N. Klug - added time series support
  * @author Andrew Fiddian-Green - Added semanticEquipmentTag
  * @author Christopher Smith - Keep configuration values out of logs
+ * @author Christopher Smith - Resolve variable references through the framework
  */
 @NonNullByDefault
 public abstract class BaseThingHandler implements ThingHandler {
 
     private static final String THING_HANDLER_THREADPOOL_NAME = "thingHandler";
+    private static final String ENV_NAMESPACE = "ENV";
     private final Logger logger = LoggerFactory.getLogger(BaseThingHandler.class);
 
     protected final ScheduledExecutorService scheduler = ThreadPoolManager
@@ -102,7 +109,11 @@ public abstract class BaseThingHandler implements ThingHandler {
             return;
         }
 
-        validateConfigurationParameters(configurationParameters);
+        if (configurationParameters.values().stream().anyMatch(VariableReferences::containsReference)) {
+            validateResolvedConfiguration(configurationParameters);
+        } else {
+            validateConfigurationParameters(configurationParameters);
+        }
 
         // can be overridden by subclasses
         Configuration configuration = editConfiguration();
@@ -171,13 +182,19 @@ public abstract class BaseThingHandler implements ThingHandler {
      * @param thing the updated Thing
      */
     protected final void setThing(Thing thing) {
+        @Nullable
         Configuration resolvedConfiguration;
         try {
-            resolvedConfiguration = ConfigUtil.resolveVariables(thing.getConfiguration());
-        } catch (IllegalArgumentException e) {
-            logger.warn("Updated thing '{}' with a thing containing invalid configuration (keys {}): {}",
-                    thing.getUID(), thing.getConfiguration().keySet(), e.getMessage());
-            resolvedConfiguration = thing.getConfiguration();
+            resolvedConfiguration = resolve(thing, thing.getConfiguration(), this.callback, false);
+        } catch (IllegalArgumentException | ConfigValidationException e) {
+            if (canUseRawConfiguration(e, thing.getConfiguration())) {
+                logger.warn("Updated thing '{}' with a thing containing invalid configuration (keys {}): {}",
+                        thing.getUID(), thing.getConfiguration().keySet(), e.getMessage());
+                resolvedConfiguration = thing.getConfiguration();
+            } else {
+                // getConfig() reports the failure to the handler
+                resolvedConfiguration = null;
+            }
         }
         synchronized (this) {
             this.thing = thing;
@@ -233,6 +250,101 @@ public abstract class BaseThingHandler implements ThingHandler {
     }
 
     /**
+     * Validates a configuration with variable references by resolving it. The type, range, pattern and options of a
+     * reference are known only after resolution.
+     * <p>
+     * A reference that cannot be resolved does not fail the validation. {@link #updateConfiguration(Configuration)}
+     * then handles it: a failed <code>${ENV:}</code> reference blocks the update, as before. A
+     * <code>${SECRET:}</code> or <code>${ENCRYPTED:}</code> reference that cannot be resolved now, for example because
+     * the provider is not available, does not block it, and the handler cannot get its configuration until the
+     * reference resolves.
+     *
+     * @param configurationParameters the changed configuration parameters, which contain a reference
+     * @throws ConfigValidationException if the resolved configuration does not match the configuration description
+     */
+    private void validateResolvedConfiguration(Map<String, Object> configurationParameters) {
+        Configuration configuration = editConfiguration();
+        configurationParameters.forEach(configuration::put);
+        try {
+            resolve(getThing(), configuration, this.callback, true);
+        } catch (IllegalArgumentException e) {
+            logger.debug("Configuration of thing '{}' cannot be resolved for validation: {}", getThing().getUID(),
+                    e.getMessage());
+        }
+    }
+
+    /**
+     * Resolves the variable references in a Thing configuration. If the configuration contains a reference and the
+     * handler has a callback, the framework resolves, normalizes and validates it, see
+     * {@link ThingHandlerCallback#resolveConfiguration(Thing, Configuration)}. Otherwise only <code>${ENV:}</code>
+     * references are resolved, and the result is validated only if <code>validate</code> is set.
+     *
+     * @throws IllegalArgumentException if a reference cannot be resolved
+     * @throws ConfigValidationException if the resolved configuration is not valid
+     */
+    @SuppressWarnings("deprecation")
+    private static Configuration resolve(Thing thing, Configuration raw, @Nullable ThingHandlerCallback callback,
+            boolean validate) {
+        if (callback != null && VariableReferences.containsReference(raw)) {
+            // a callback mock without a stub returns null
+            Optional<Configuration> resolved = Optional.ofNullable(callback.resolveConfiguration(thing, raw));
+            if (resolved.isPresent()) {
+                return resolved.get();
+            }
+        }
+        Configuration resolved = ConfigUtil.resolveVariables(raw);
+        if (validate && callback != null) {
+            callback.validateConfigurationParameters(thing, resolved.getProperties());
+        }
+        return resolved;
+    }
+
+    /**
+     * Validates a channel configuration. A configuration with variable references is validated after resolution.
+     *
+     * @throws IllegalArgumentException if a reference cannot be resolved
+     * @throws ConfigValidationException if the configuration is not valid
+     */
+    private static void validateChannelConfiguration(Channel channel, ThingHandlerCallback callback) {
+        Configuration configuration = channel.getConfiguration();
+        // a callback mock without a stub returns null
+        if (VariableReferences.containsReference(configuration)
+                && Optional.ofNullable(callback.resolveConfiguration(channel, configuration)).isPresent()) {
+            return;
+        }
+        callback.validateConfigurationParameters(channel, configuration.getProperties());
+    }
+
+    /**
+     * Before the framework resolved references, a failed <code>${ENV:}</code> reference left the raw configuration
+     * in place. This stays so for configurations with only <code>${ENV:}</code> references. A
+     * <code>${SECRET:}</code> or <code>${ENCRYPTED:}</code> reference must never reach the handler as text.
+     */
+    private static boolean canUseRawConfiguration(RuntimeException e, Configuration raw) {
+        return e instanceof IllegalArgumentException
+                && !(e instanceof VariableResolutionException v && !isEnvFailure(v))
+                && raw.getProperties().values().stream().noneMatch(BaseThingHandler::containsNonEnvReference);
+    }
+
+    private static boolean isEnvFailure(VariableResolutionException e) {
+        return ENV_NAMESPACE.equals(e.getNamespace());
+    }
+
+    private static boolean containsNonEnvReference(@Nullable Object value) {
+        if (value instanceof String string) {
+            Matcher matcher = VariableReferences.REFERENCE_PATTERN.matcher(string);
+            while (matcher.find()) {
+                if (!ENV_NAMESPACE.equals(matcher.group("namespace"))) {
+                    return true;
+                }
+            }
+        } else if (value instanceof Collection<?> collection) {
+            return collection.stream().anyMatch(BaseThingHandler::containsNonEnvReference);
+        }
+        return false;
+    }
+
+    /**
      * Get the {@link ConfigDescription} of the thing
      *
      * @return the config description (or null if not found or handler disposed)
@@ -277,28 +389,51 @@ public abstract class BaseThingHandler implements ThingHandler {
 
     /**
      * Returns the configuration of the thing.
-     * Variable patterns are automatically resolved to the variable value.
+     * Variable references such as <code>${SECRET:name}</code> are resolved by the framework, and the resolved values
+     * are normalized and validated against the configuration description.
      *
      * <p>
      * To modify the configuration, retrieve an editable configuration through {@link #editConfiguration()} and persist
-     * the changed configuration with {@link #updateConfiguration(Configuration)}.
+     * the changed configuration with {@link #updateConfiguration(Configuration)}. Do not persist the configuration
+     * returned by this method, because it contains the resolved values instead of the references.
+     *
+     * <p>
+     * If an <code>${ENV:}</code> reference cannot be resolved and the configuration has no other kind of reference, a
+     * warning is logged and the configuration is returned with the references unresolved.
      *
      * @return configuration of the thing
+     * @throws IllegalArgumentException if a <code>${SECRET:}</code> or <code>${ENCRYPTED:}</code> reference cannot be
+     *             resolved, for example because its provider is not available. The framework throws a
+     *             {@link VariableResolutionException}.
+     * @throws ConfigValidationException if a resolved value does not match the configuration description
      */
     protected Configuration getConfig() {
         Configuration resolvedConfig = this.resolvedConfig;
-        if (resolvedConfig == null) {
-            synchronized (this) {
-                resolvedConfig = this.resolvedConfig;
-                if (resolvedConfig == null) {
-                    try {
-                        this.resolvedConfig = resolvedConfig = ConfigUtil.resolveVariables(getRawConfig());
-                    } catch (IllegalArgumentException e) {
-                        logger.warn("Failed to resolve variables for configuration (keys {}) of thing '{}': {}",
-                                getRawConfig().keySet(), getThing().getUID(), e.getMessage());
-                        return new Configuration(getRawConfig());
-                    }
-                }
+        if (resolvedConfig != null) {
+            return new Configuration(resolvedConfig);
+        }
+        Thing thing;
+        ThingHandlerCallback callback;
+        synchronized (this) {
+            thing = this.thing;
+            callback = this.callback;
+        }
+        // a copy, because updateConfiguration() changes the configuration of the Thing in place
+        Configuration raw = new Configuration(thing.getConfiguration());
+        // resolution can take time, so no lock is held during it
+        try {
+            resolvedConfig = resolve(thing, raw, callback, false);
+        } catch (IllegalArgumentException | ConfigValidationException e) {
+            if (!canUseRawConfiguration(e, raw)) {
+                throw e;
+            }
+            logger.warn("Failed to resolve variables for configuration (keys {}) of thing '{}': {}", raw.keySet(),
+                    thing.getUID(), e.getMessage());
+            return raw;
+        }
+        synchronized (this) {
+            if (this.resolvedConfig == null && raw.equals(this.thing.getConfiguration())) {
+                this.resolvedConfig = resolvedConfig;
             }
         }
         return new Configuration(resolvedConfig);
@@ -585,17 +720,24 @@ public abstract class BaseThingHandler implements ThingHandler {
                     this.getClass().getSimpleName(), thing.getUID());
             return;
         }
+        @Nullable
         Configuration resolvedConfiguration;
         try {
-            resolvedConfiguration = ConfigUtil.resolveVariables(thing.getConfiguration());
+            resolvedConfiguration = resolve(thing, thing.getConfiguration(), callback, true);
+        } catch (VariableResolutionException e) {
+            if (isEnvFailure(e)) {
+                logger.warn(
+                        "Attempt to update thing '{}' with a thing containing invalid configuration (keys {}) blocked: {}",
+                        thing.getUID(), thing.getConfiguration().keySet(), e.getMessage());
+                return;
+            }
+            // the update keeps the references; getConfig() reports the failure to the handler
+            resolvedConfiguration = null;
         } catch (IllegalArgumentException e) {
             logger.warn(
                     "Attempt to update thing '{}' with a thing containing invalid configuration (keys {}) blocked: {}",
                     thing.getUID(), thing.getConfiguration().keySet(), e.getMessage());
             return;
-        }
-        try {
-            callback.validateConfigurationParameters(thing, resolvedConfiguration.getProperties());
         } catch (ConfigValidationException e) {
             logger.warn(
                     "Attempt to update thing '{}' with a thing containing invalid configuration blocked. This is most likely a bug. Invalid parameters: {}",
@@ -604,7 +746,14 @@ public abstract class BaseThingHandler implements ThingHandler {
         }
         for (Channel channel : thing.getChannels()) {
             try {
-                callback.validateConfigurationParameters(channel, channel.getConfiguration().getProperties());
+                validateChannelConfiguration(channel, callback);
+            } catch (VariableResolutionException e) {
+                if (isEnvFailure(e)) {
+                    logger.warn(
+                            "Attempt to update thing '{}' with channel '{}' containing invalid configuration (keys {}) blocked: {}",
+                            thing.getUID(), channel.getUID(), channel.getConfiguration().keySet(), e.getMessage());
+                    return;
+                }
             } catch (ConfigValidationException e) {
                 logger.warn(
                         "Attempt to update thing '{}' with channel '{}' containing invalid configuration blocked. This is most likely a bug. Invalid parameters: {}",
@@ -640,23 +789,30 @@ public abstract class BaseThingHandler implements ThingHandler {
      */
     protected void updateConfiguration(Configuration configuration) {
         Map<String, Object> old = getRawConfig().getProperties();
-        Configuration oldResolved = getConfig();
+        // not getConfig(), which fails while a reference of the old configuration cannot be resolved
+        Configuration oldResolved = this.resolvedConfig;
         ThingHandlerCallback callback = this.callback;
         if (callback == null) {
             logger.warn("Handler {} tried updating its configuration although the handler was already disposed.",
                     this.getClass().getSimpleName());
             return;
         }
+        @Nullable
         Configuration resolvedConfiguration;
         try {
-            resolvedConfiguration = ConfigUtil.resolveVariables(configuration);
+            resolvedConfiguration = resolve(this.thing, configuration, callback, true);
+        } catch (VariableResolutionException e) {
+            if (isEnvFailure(e)) {
+                logger.warn("Attempt to apply configuration (keys {}) on thing '{}' blocked: {}",
+                        configuration.keySet(), thing.getUID(), e.getMessage());
+                return;
+            }
+            // the update keeps the references; getConfig() reports the failure to the handler
+            resolvedConfiguration = null;
         } catch (IllegalArgumentException e) {
             logger.warn("Attempt to apply configuration (keys {}) on thing '{}' blocked: {}", configuration.keySet(),
                     thing.getUID(), e.getMessage());
             return;
-        }
-        try {
-            callback.validateConfigurationParameters(this.thing, resolvedConfiguration.getProperties());
         } catch (ConfigValidationException e) {
             logger.warn(
                     "Attempt to apply invalid configuration on thing '{}' blocked. This is most likely a bug. Invalid parameters: {}",

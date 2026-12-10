@@ -523,6 +523,65 @@ public class ThingManagerOSGiJavaTest extends JavaOSGiTest {
     }
 
     @Test
+    public void testHandlerGetsResolvedConfiguration() {
+        AtomicReference<@Nullable Configuration> handlerConfiguration = new AtomicReference<>();
+        registerThingHandlerFactory(THING_TYPE_UID, thing -> new BaseThingHandler(thing) {
+            @Override
+            public void handleCommand(ChannelUID channelUID, Command command) {
+            }
+
+            @Override
+            public void initialize() {
+                handlerConfiguration.set(getConfig());
+                updateStatus(ThingStatus.ONLINE);
+            }
+        });
+
+        registerService(new VariableResolver() {
+            @Override
+            public String getNamespace() {
+                return "SECRET";
+            }
+
+            @Override
+            public String resolve(String expression, VariableContext context) {
+                if ("port".equals(expression)) {
+                    return "8080";
+                }
+                throw new VariableResolutionException(Reason.NOT_FOUND, "SECRET", expression, context);
+            }
+        }, VariableResolver.class.getName());
+
+        ConfigDescriptionProvider mockConfigDescriptionProvider = mock(ConfigDescriptionProvider.class);
+        registerService(mockConfigDescriptionProvider, ConfigDescriptionProvider.class.getName());
+        when(mockConfigDescriptionProvider.getConfigDescription(eq(configDescriptionThing), any()))
+                .thenReturn(ConfigDescriptionBuilder.create(configDescriptionThing)
+                        .withParameter(ConfigDescriptionParameterBuilder.create("port", Type.INTEGER).build()).build());
+
+        Thing thing = ThingBuilder.create(THING_TYPE_UID, THING_UID)
+                .withConfiguration(new Configuration(Map.of("port", "${SECRET:port}"))).build();
+        managedThingProvider.add(thing);
+        waitForAssert(() -> assertEquals(ThingStatus.ONLINE, thing.getStatus()));
+        Configuration configuration = handlerConfiguration.get();
+        assertNotNull(configuration);
+        assertEquals(new BigDecimal(8080), configuration.get("port"));
+        managedThingProvider.remove(thing.getUID());
+
+        // a reference that cannot be resolved never reaches the handler as text
+        handlerConfiguration.set(null);
+        Thing missingSecretThing = ThingBuilder.create(THING_TYPE_UID, THING_UID)
+                .withConfiguration(new Configuration(Map.of("port", "${SECRET:missing}"))).build();
+        managedThingProvider.add(missingSecretThing);
+        waitForAssert(() -> {
+            assertEquals(ThingStatus.UNINITIALIZED, missingSecretThing.getStatus());
+            assertEquals(ThingStatusDetail.HANDLER_INITIALIZING_ERROR,
+                    missingSecretThing.getStatusInfo().getStatusDetail());
+        });
+        assertNull(handlerConfiguration.get());
+        managedThingProvider.remove(missingSecretThing.getUID());
+    }
+
+    @Test
     public void testChildHandlerInitializedReplacedUnitializedThing() {
         Semaphore childHandlerInitializedSemaphore = new Semaphore(1);
         Semaphore thingUpdatedSemapthore = new Semaphore(1);
