@@ -25,6 +25,7 @@ import java.net.URI;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 
 import org.eclipse.jdt.annotation.NonNullByDefault;
 import org.eclipse.jdt.annotation.Nullable;
@@ -547,6 +548,72 @@ public class ConfigDescriptionValidatorTest {
     @Test
     public void assertValidateCanHandleUnknownURIs() throws Exception {
         configDescriptionValidator.validate(params, new URI(UNKNOWN));
+    }
+
+    @Test
+    public void validateUnresolvedAcceptsWholeValueReferences() {
+        params.put(BOOL_REQUIRED_PARAM_NAME, "${ENV:BOOL}");
+        params.put(TXT_MIN_PARAM_NAME, "${SECRET:text}");
+        params.put(TXT_PATTERN_PARAM_NAME, "${SECRET:openbao/text}");
+        params.put(TXT_PARAM_WITH_LIMITED_OPTIONS_NAME, "${ENV:SCHEME}");
+        params.put(TXT_MULTIPLE_LIMIT_PARAM_NAME, List.of("1", "${SECRET:second}"));
+        params.put(INT_REQUIRED_PARAM_NAME, "${ENV:INT}");
+        params.put(INT_MIN_PARAM_NAME, "${SECRET:int}");
+        params.put(INT_OPTION_PARAM_NAME, "${ENCRYPTED:openbao/abc}");
+        params.put(DECIMAL_WITH_LIMITED_OPTIONS_NAME, "${ENV:DECIMAL}");
+        params.put(DECIMAL_MAX_PARAM_NAME, "${SECRET:decimal}");
+
+        configDescriptionValidator.validateUnresolved(params, CONFIG_DESCRIPTION_URI);
+    }
+
+    @Test
+    public void validateChecksWholeValueReferences() {
+        params.put(DECIMAL_WITH_LIMITED_OPTIONS_NAME, "${SECRET:decimal}");
+
+        ConfigValidationException exception = Assertions.assertThrows(ConfigValidationException.class,
+                () -> configDescriptionValidator.validate(params, CONFIG_DESCRIPTION_URI));
+        assertThat(exception.getValidationMessages().keySet(), is(Set.of(DECIMAL_WITH_LIMITED_OPTIONS_NAME)));
+    }
+
+    @Test
+    public void validateUnresolvedChecksPartialReferences() {
+        params.put(TXT_PATTERN_PARAM_NAME, "a${ENV:B}c");
+
+        ConfigValidationException exception = Assertions.assertThrows(ConfigValidationException.class,
+                () -> configDescriptionValidator.validateUnresolved(params, CONFIG_DESCRIPTION_URI));
+        assertThat(exception.getValidationMessages().keySet(), is(Set.of(TXT_PATTERN_PARAM_NAME)));
+    }
+
+    @Test
+    public void validateUnresolvedChecksUnknownNamespaces() {
+        params.put(DECIMAL_WITH_LIMITED_OPTIONS_NAME, "${OTHER:decimal}");
+
+        ConfigValidationException exception = Assertions.assertThrows(ConfigValidationException.class,
+                () -> configDescriptionValidator.validateUnresolved(params, CONFIG_DESCRIPTION_URI));
+        assertThat(exception.getValidationMessages().keySet(), is(Set.of(DECIMAL_WITH_LIMITED_OPTIONS_NAME)));
+    }
+
+    @Test
+    public void validateUnresolvedChecksRequiredParameters() {
+        params.put(INT_REQUIRED_PARAM_NAME, null);
+
+        ConfigValidationException exception = Assertions.assertThrows(ConfigValidationException.class,
+                () -> configDescriptionValidator.validateUnresolved(params, CONFIG_DESCRIPTION_URI));
+        assertThat(getConfigValidationMessages(exception),
+                is(List.of(new ConfigValidationMessage(INT_REQUIRED_PARAM_NAME,
+                        MessageKey.PARAMETER_REQUIRED.defaultMessage, MessageKey.PARAMETER_REQUIRED.key))));
+    }
+
+    @Test
+    public void validateUnresolvedChecksMultipleLimit() {
+        params.put(TXT_MULTIPLE_LIMIT_PARAM_NAME, List.of("${ENV:A}", "${ENV:B}", "${ENV:C}"));
+
+        ConfigValidationException exception = Assertions.assertThrows(ConfigValidationException.class,
+                () -> configDescriptionValidator.validateUnresolved(params, CONFIG_DESCRIPTION_URI));
+        assertThat(getConfigValidationMessages(exception),
+                is(List.of(new ConfigValidationMessage(TXT_MULTIPLE_LIMIT_PARAM_NAME,
+                        MessageKey.MULTIPLE_LIMIT_VIOLATED.defaultMessage, MessageKey.MULTIPLE_LIMIT_VIOLATED.key, 2,
+                        3))));
     }
 
     @SuppressWarnings("unchecked")

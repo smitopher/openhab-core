@@ -685,7 +685,7 @@ public class ThingManagerImpl implements ReadyTracker, ThingManager, ThingTracke
             return;
         }
 
-        configDescriptionValidator.validate(configuration.getProperties(), configDescriptionURI);
+        configDescriptionValidator.validateUnresolved(configuration.getProperties(), configDescriptionURI);
     }
 
     private void normalizeThingConfiguration(Thing thing) throws ConfigValidationException {

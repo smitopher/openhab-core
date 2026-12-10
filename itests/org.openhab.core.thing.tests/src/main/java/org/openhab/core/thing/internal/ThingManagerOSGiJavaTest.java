@@ -19,6 +19,7 @@ import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.*;
 
+import java.math.BigDecimal;
 import java.net.URI;
 import java.util.List;
 import java.util.Locale;
@@ -414,6 +415,33 @@ public class ThingManagerOSGiJavaTest extends JavaOSGiTest {
         // verify a satisfied config does not prevent it from getting initialized anymore
         assertThingStatus(Map.of(CONFIG_PARAM_NAME, "value"), Map.of(CONFIG_PARAM_NAME, "value"), ThingStatus.ONLINE,
                 ThingStatusDetail.NONE);
+    }
+
+    @Test
+    public void testInitializeWithVariableReferenceOnNumberParameter() {
+        registerThingHandlerFactory(THING_TYPE_UID, thing -> new BaseThingHandler(thing) {
+            @Override
+            public void handleCommand(ChannelUID channelUID, Command command) {
+            }
+
+            @Override
+            public void initialize() {
+                updateStatus(ThingStatus.ONLINE);
+            }
+        });
+
+        ConfigDescriptionProvider mockConfigDescriptionProvider = mock(ConfigDescriptionProvider.class);
+        ConfigDescriptionParameter parameter = ConfigDescriptionParameterBuilder.create(CONFIG_PARAM_NAME, Type.INTEGER)
+                .withRequired(true).withMinimum(BigDecimal.ONE).build();
+        registerService(mockConfigDescriptionProvider, ConfigDescriptionProvider.class.getName());
+        when(mockConfigDescriptionProvider.getConfigDescription(eq(configDescriptionThing), any()))
+                .thenReturn(ConfigDescriptionBuilder.create(configDescriptionThing).withParameter(parameter).build());
+        when(mockConfigDescriptionProvider.getConfigDescription(eq(configDescriptionChannel), any()))
+                .thenReturn(ConfigDescriptionBuilder.create(configDescriptionChannel).withParameter(parameter).build());
+
+        // the value of a reference is known only after resolution, so the minimum does not block initialization
+        assertThingStatus(Map.of(CONFIG_PARAM_NAME, "${ENV:PORT}"), Map.of(CONFIG_PARAM_NAME, "${SECRET:port}"),
+                ThingStatus.ONLINE, ThingStatusDetail.NONE);
     }
 
     @Test
