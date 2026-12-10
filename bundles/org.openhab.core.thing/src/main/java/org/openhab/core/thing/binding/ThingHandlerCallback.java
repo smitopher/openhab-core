@@ -18,8 +18,10 @@ import java.util.Map;
 import org.eclipse.jdt.annotation.NonNullByDefault;
 import org.eclipse.jdt.annotation.Nullable;
 import org.openhab.core.config.core.ConfigDescription;
+import org.openhab.core.config.core.ConfigUtil;
 import org.openhab.core.config.core.Configuration;
 import org.openhab.core.config.core.validation.ConfigValidationException;
+import org.openhab.core.config.core.variable.VariableResolutionException;
 import org.openhab.core.thing.Bridge;
 import org.openhab.core.thing.Channel;
 import org.openhab.core.thing.ChannelGroupUID;
@@ -46,6 +48,7 @@ import org.openhab.core.types.TimeSeries;
  * @author Stefan Bußweiler - Added new thing status info, added new configuration update info
  * @author Christoph Weitkamp - Moved OSGI ServiceTracker from BaseThingHandler to ThingHandlerCallback
  * @author Christoph Weitkamp - Added preconfigured ChannelGroupBuilder
+ * @author Christopher Smith - Added resolution of variable references
  */
 @NonNullByDefault
 public interface ThingHandlerCallback {
@@ -109,6 +112,53 @@ public interface ThingHandlerCallback {
      *             their declarations in the configuration description
      */
     void validateConfigurationParameters(Channel channel, Map<String, Object> configurationParameters);
+
+    /**
+     * Returns the effective configuration of a Thing. In the effective configuration, each variable reference such as
+     * <code>${SECRET:name}</code> is replaced by its value, and the replaced values are normalized against the
+     * configuration description. The effective configuration is then validated against the configuration
+     * description.
+     * <p>
+     * The given configuration does not change. The effective configuration must not be stored, for example with
+     * {@link #thingUpdated(Thing)}, because that would replace the references by their values.
+     * <p>
+     * If a value that a reference resolves to is not valid, the validation message does not contain that value.
+     * <p>
+     * The default implementation resolves only <code>${ENV:}</code> references, does not normalize them, and then
+     * calls {@link #validateConfigurationParameters(Thing, Map)}.
+     *
+     * @param thing the Thing that the configuration belongs to
+     * @param configuration the configuration with references, for example the configuration of the Thing or an
+     *            updated configuration
+     * @return a new configuration with resolved values
+     * @throws IllegalArgumentException if a reference cannot be resolved. The framework throws a
+     *             {@link VariableResolutionException}, which tells the reason.
+     * @throws ConfigValidationException if the effective configuration does not match the configuration description
+     */
+    default Configuration resolveConfiguration(Thing thing, Configuration configuration) {
+        Configuration resolved = ConfigUtil.resolveVariables(configuration);
+        validateConfigurationParameters(thing, resolved.getProperties());
+        return resolved;
+    }
+
+    /**
+     * Returns the effective configuration of a channel. See {@link #resolveConfiguration(Thing, Configuration)}.
+     * <p>
+     * The default implementation resolves only <code>${ENV:}</code> references, does not normalize them, and then
+     * calls {@link #validateConfigurationParameters(Channel, Map)}.
+     *
+     * @param channel the channel that the configuration belongs to
+     * @param configuration the configuration with references
+     * @return a new configuration with resolved values
+     * @throws IllegalArgumentException if a reference cannot be resolved. The framework throws a
+     *             {@link VariableResolutionException}, which tells the reason.
+     * @throws ConfigValidationException if the effective configuration does not match the configuration description
+     */
+    default Configuration resolveConfiguration(Channel channel, Configuration configuration) {
+        Configuration resolved = ConfigUtil.resolveVariables(configuration);
+        validateConfigurationParameters(channel, resolved.getProperties());
+        return resolved;
+    }
 
     /**
      * Get the {@link ConfigDescription} for a {@link ChannelTypeUID}

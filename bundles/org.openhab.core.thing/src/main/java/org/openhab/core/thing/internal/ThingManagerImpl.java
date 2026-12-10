@@ -28,6 +28,7 @@ import java.util.concurrent.ScheduledFuture;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.locks.Lock;
 import java.util.concurrent.locks.ReentrantLock;
+import java.util.stream.Collectors;
 
 import org.eclipse.jdt.annotation.NonNullByDefault;
 import org.eclipse.jdt.annotation.Nullable;
@@ -36,12 +37,16 @@ import org.openhab.core.common.ThreadPoolManager;
 import org.openhab.core.common.registry.ManagedProvider;
 import org.openhab.core.common.registry.Provider;
 import org.openhab.core.config.core.ConfigDescription;
+import org.openhab.core.config.core.ConfigDescriptionParameter;
 import org.openhab.core.config.core.ConfigDescriptionRegistry;
 import org.openhab.core.config.core.ConfigUtil;
 import org.openhab.core.config.core.Configuration;
 import org.openhab.core.config.core.validation.ConfigDescriptionValidator;
 import org.openhab.core.config.core.validation.ConfigValidationException;
 import org.openhab.core.config.core.validation.ConfigValidationMessage;
+import org.openhab.core.config.core.variable.ConfigurationResolver;
+import org.openhab.core.config.core.variable.VariableReferences;
+import org.openhab.core.config.core.variable.VariableResolutionException;
 import org.openhab.core.events.EventPublisher;
 import org.openhab.core.i18n.TranslationProvider;
 import org.openhab.core.service.ReadyMarker;
@@ -118,6 +123,7 @@ import org.slf4j.LoggerFactory;
  * @author Yordan Zhelev - Added thing disabling mechanism
  * @author Björn Lange - Ignore illegal thing status transitions instead of throwing IllegalArgumentException
  * @author Jan N. Klug - Add thing update mechanism
+ * @author Christopher Smith - Resolve variable references in effective configurations
  */
 @NonNullByDefault
 @Component(immediate = true, service = { ThingTypeMigrationService.class, ThingManager.class })
@@ -155,6 +161,7 @@ public class ThingManagerImpl implements ReadyTracker, ThingManager, ThingTracke
     protected final CommunicationManager communicationManager;
     protected final ConfigDescriptionRegistry configDescriptionRegistry;
     protected final ConfigDescriptionValidator configDescriptionValidator;
+    private final ConfigurationResolver configurationResolver;
     private final EventPublisher eventPublisher;
     protected final ThingTypeRegistry thingTypeRegistry;
     protected final ItemChannelLinkRegistry itemChannelLinkRegistry;
@@ -181,6 +188,7 @@ public class ThingManagerImpl implements ReadyTracker, ThingManager, ThingTracke
             final @Reference CommunicationManager communicationManager,
             final @Reference ConfigDescriptionRegistry configDescriptionRegistry,
             final @Reference ConfigDescriptionValidator configDescriptionValidator,
+            final @Reference ConfigurationResolver configurationResolver,
             final @Reference EventPublisher eventPublisher,
             final @Reference ItemChannelLinkRegistry itemChannelLinkRegistry,
             final @Reference ReadyService readyService, //
@@ -197,6 +205,7 @@ public class ThingManagerImpl implements ReadyTracker, ThingManager, ThingTracke
         this.communicationManager = communicationManager;
         this.configDescriptionRegistry = configDescriptionRegistry;
         this.configDescriptionValidator = configDescriptionValidator;
+        this.configurationResolver = configurationResolver;
         this.eventPublisher = eventPublisher;
         this.itemChannelLinkRegistry = itemChannelLinkRegistry;
         this.readyService = readyService;
@@ -686,6 +695,72 @@ public class ThingManagerImpl implements ReadyTracker, ThingManager, ThingTracke
         }
 
         configDescriptionValidator.validate(configuration.getProperties(), configDescriptionURI);
+    }
+
+    /**
+     * Resolves the variable references in a configuration, normalizes the resolved values and validates the result.
+     * See {@link ThingHandlerCallback#resolveConfiguration(Thing, Configuration)}.
+     *
+     * @param prototype the Thing type or channel type, or <code>null</code> if it is not known
+     * @param targetUID the UID of the Thing or channel
+     * @param configuration the configuration with references
+     * @return a new configuration with resolved values
+     * @throws VariableResolutionException if a reference cannot be resolved
+     * @throws ConfigValidationException if the resolved configuration is not valid
+     */
+    Configuration resolveEffectiveConfiguration(@Nullable AbstractDescriptionType prototype, UID targetUID,
+            Configuration configuration) throws VariableResolutionException, ConfigValidationException {
+        Configuration resolved = VariableReferences.containsReference(configuration)
+                ? configurationResolver.resolve(configuration, targetUID.toString())
+                : new Configuration(configuration.getProperties());
+
+        URI configDescriptionURI = prototype == null ? null : prototype.getConfigDescriptionURI();
+        if (configDescriptionURI == null) {
+            return resolved;
+        }
+
+        Set<String> referencedKeys = configuration.keySet().stream()
+                .filter(key -> VariableReferences.containsReference(configuration.get(key)))
+                .collect(Collectors.toSet());
+        ConfigDescription configDescription = configDescriptionRegistry.getConfigDescription(configDescriptionURI);
+        if (configDescription != null) {
+            Map<String, ConfigDescriptionParameter> parameters = configDescription.toParametersMap();
+            for (String key : referencedKeys) {
+                ConfigDescriptionParameter parameter = parameters.get(key);
+                Object value = resolved.get(key);
+                if (parameter != null && value != null) {
+                    resolved.put(key, ConfigUtil.normalizeType(value, parameter));
+                }
+            }
+        }
+
+        try {
+            configDescriptionValidator.validate(resolved.getProperties(), configDescriptionURI);
+        } catch (ConfigValidationException e) {
+            throw withoutResolvedValues(e, referencedKeys);
+        }
+        return resolved;
+    }
+
+    /**
+     * Validation messages can contain the rejected value, and they reach logs, the Thing status and REST responses.
+     * If a value that a reference resolved to is rejected, all messages are replaced by messages that name only the
+     * kind of violation.
+     */
+    private ConfigValidationException withoutResolvedValues(ConfigValidationException e, Set<String> referencedKeys) {
+        Map<String, String> messageKeys = e.getValidationMessageKeys();
+        if (messageKeys.keySet().stream().noneMatch(referencedKeys::contains)) {
+            return e;
+        }
+        List<ConfigValidationMessage> messages = messageKeys.entrySet().stream()
+                .map(entry -> referencedKeys.contains(entry.getKey())
+                        ? new ConfigValidationMessage(entry.getKey(),
+                                "The resolved value of the reference is not valid ({0}).", "reference_value_invalid",
+                                entry.getValue())
+                        : new ConfigValidationMessage(entry.getKey(), "The value is not valid ({0}).", "value_invalid",
+                                entry.getValue()))
+                .toList();
+        return new ConfigValidationException(bundleContext.getBundle(), translationProvider, messages);
     }
 
     private void normalizeThingConfiguration(Thing thing) throws ConfigValidationException {

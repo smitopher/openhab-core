@@ -16,7 +16,10 @@ import static org.junit.jupiter.api.Assertions.*;
 import static org.mockito.Mockito.*;
 
 import java.lang.reflect.Method;
+import java.math.BigDecimal;
+import java.net.URI;
 import java.util.List;
+import java.util.Map;
 
 import org.eclipse.jdt.annotation.NonNullByDefault;
 import org.junit.jupiter.api.BeforeEach;
@@ -29,8 +32,18 @@ import org.mockito.junit.jupiter.MockitoSettings;
 import org.mockito.quality.Strictness;
 import org.openhab.core.common.SafeCaller;
 import org.openhab.core.common.SafeCallerBuilder;
+import org.openhab.core.config.core.ConfigDescriptionBuilder;
+import org.openhab.core.config.core.ConfigDescriptionParameter;
+import org.openhab.core.config.core.ConfigDescriptionParameter.Type;
+import org.openhab.core.config.core.ConfigDescriptionParameterBuilder;
 import org.openhab.core.config.core.ConfigDescriptionRegistry;
+import org.openhab.core.config.core.Configuration;
 import org.openhab.core.config.core.validation.ConfigDescriptionValidator;
+import org.openhab.core.config.core.validation.ConfigValidationException;
+import org.openhab.core.config.core.validation.ConfigValidationMessage;
+import org.openhab.core.config.core.variable.ConfigurationResolver;
+import org.openhab.core.config.core.variable.VariableResolutionException;
+import org.openhab.core.config.core.variable.VariableResolutionException.Reason;
 import org.openhab.core.events.EventPublisher;
 import org.openhab.core.i18n.TranslationProvider;
 import org.openhab.core.service.ReadyService;
@@ -54,15 +67,20 @@ import org.openhab.core.thing.type.ChannelTypeRegistry;
 import org.openhab.core.thing.type.ThingType;
 import org.openhab.core.thing.type.ThingTypeRegistry;
 import org.openhab.core.util.BundleResolver;
+import org.osgi.framework.Bundle;
 import org.osgi.framework.BundleContext;
 
 /**
  * @author Simon Kaufmann - Initial contribution
+ * @author Christopher Smith - Tests for effective configuration
  */
 @ExtendWith(MockitoExtension.class)
 @MockitoSettings(strictness = Strictness.LENIENT)
 @NonNullByDefault
 public class ThingManagerImplTest extends JavaTest {
+
+    private static final URI CONFIG_DESCRIPTION_URI = URI.create("thing-type:test:thing");
+    private static final ThingUID THING_UID = new ThingUID("test", "thing");
 
     private @Mock @NonNullByDefault({}) ChannelGroupTypeRegistry channelGroupTypeRegistryMock;
     private @Mock @NonNullByDefault({}) ChannelTypeRegistry channelTypeRegistryMock;
@@ -70,6 +88,7 @@ public class ThingManagerImplTest extends JavaTest {
     private @Mock @NonNullByDefault({}) EventPublisher eventPublisherMock;
     private @Mock @NonNullByDefault({}) ConfigDescriptionRegistry configDescriptionRegistryMock;
     private @Mock @NonNullByDefault({}) ConfigDescriptionValidator configDescriptionValidatorMock;
+    private @Mock @NonNullByDefault({}) ConfigurationResolver configurationResolverMock;
     private @Mock @NonNullByDefault({}) ItemChannelLinkRegistry itemChannelLinkRegistryMock;
     private @Mock @NonNullByDefault({}) ThingTypeRegistry thingTypeRegistryMock;
     private @Mock @NonNullByDefault({}) ReadyService readyServiceMock;
@@ -98,10 +117,10 @@ public class ThingManagerImplTest extends JavaTest {
 
     private ThingManagerImpl createThingManager() {
         return new ThingManagerImpl(channelGroupTypeRegistryMock, channelTypeRegistryMock, communicationManagerMock,
-                configDescriptionRegistryMock, configDescriptionValidatorMock, eventPublisherMock,
-                itemChannelLinkRegistryMock, readyServiceMock, safeCallerMock, storageServiceMock, thingRegistryMock,
-                thingStatusInfoI18nLocalizationService, thingTypeRegistryMock, thingUpdateInstructionReaderMock,
-                bundleResolverMock, translationProviderMock, bundleContextMock);
+                configDescriptionRegistryMock, configDescriptionValidatorMock, configurationResolverMock,
+                eventPublisherMock, itemChannelLinkRegistryMock, readyServiceMock, safeCallerMock, storageServiceMock,
+                thingRegistryMock, thingStatusInfoI18nLocalizationService, thingTypeRegistryMock,
+                thingUpdateInstructionReaderMock, bundleResolverMock, translationProviderMock, bundleContextMock);
     }
 
     private static NoClassDefFoundError missingFactoryDependency() {
@@ -367,5 +386,111 @@ public class ThingManagerImplTest extends JavaTest {
         stopInterceptedLogger(ThingManagerImpl.class);
         assertLogMessage(ThingManagerImpl.class, LogLevel.ERROR,
                 "Thing 'test::thing2' is different from thing tracked by ThingManager. This is a bug.");
+    }
+
+    @Test
+    public void resolveEffectiveConfigurationNormalizesAndValidatesResolvedValues() {
+        ThingManagerImpl thingManager = createThingManager();
+        mockConfigDescription(ConfigDescriptionParameterBuilder.create("port", Type.INTEGER).build(),
+                ConfigDescriptionParameterBuilder.create("host", Type.TEXT).build());
+        Configuration raw = new Configuration(Map.of("port", "${SECRET:port}", "host", "example.org"));
+        when(configurationResolverMock.resolve(raw, THING_UID.toString()))
+                .thenReturn(new Configuration(Map.of("port", "8080", "host", "example.org")));
+
+        Configuration effective = thingManager.resolveEffectiveConfiguration(thingTypeMock, THING_UID, raw);
+
+        assertEquals(new BigDecimal(8080), effective.get("port"));
+        assertEquals("example.org", effective.get("host"));
+        assertEquals("${SECRET:port}", raw.get("port"));
+        verify(configDescriptionValidatorMock).validate(effective.getProperties(), CONFIG_DESCRIPTION_URI);
+    }
+
+    @Test
+    public void resolveEffectiveConfigurationSkipsResolverWithoutReferences() {
+        ThingManagerImpl thingManager = createThingManager();
+        mockConfigDescription(ConfigDescriptionParameterBuilder.create("host", Type.TEXT).build());
+        Configuration raw = new Configuration(Map.of("host", "example.org"));
+
+        Configuration effective = thingManager.resolveEffectiveConfiguration(thingTypeMock, THING_UID, raw);
+
+        assertEquals(raw.getProperties(), effective.getProperties());
+        verifyNoInteractions(configurationResolverMock);
+        verify(configDescriptionValidatorMock).validate(effective.getProperties(), CONFIG_DESCRIPTION_URI);
+    }
+
+    @Test
+    public void resolveEffectiveConfigurationPassesResolutionFailures() {
+        ThingManagerImpl thingManager = createThingManager();
+        Configuration raw = new Configuration(Map.of("token", "${SECRET:token}"));
+        VariableResolutionException failure = new VariableResolutionException(Reason.NOT_FOUND, "SECRET", "token");
+        when(configurationResolverMock.resolve(raw, THING_UID.toString())).thenThrow(failure);
+
+        VariableResolutionException exception = assertThrows(VariableResolutionException.class,
+                () -> thingManager.resolveEffectiveConfiguration(thingTypeMock, THING_UID, raw));
+
+        assertSame(failure, exception);
+        verifyNoInteractions(configDescriptionValidatorMock);
+    }
+
+    @Test
+    public void resolveEffectiveConfigurationKeepsResolvedValuesOutOfValidationMessages() {
+        ThingManagerImpl thingManager = createThingManager();
+        when(bundleContextMock.getBundle()).thenReturn(mock(Bundle.class));
+        mockConfigDescription(
+                ConfigDescriptionParameterBuilder.create("token", Type.TEXT).withPattern("[0-9]+").build(),
+                ConfigDescriptionParameterBuilder.create("host", Type.TEXT).withPattern("[a-z.]+").build());
+        Configuration raw = new Configuration(Map.of("token", "${SECRET:token}", "host", "EXAMPLE"));
+        when(configurationResolverMock.resolve(raw, THING_UID.toString()))
+                .thenReturn(new Configuration(Map.of("token", "s3cr3t-value", "host", "EXAMPLE")));
+        doThrow(new ConfigValidationException(mock(Bundle.class), translationProviderMock,
+                List.of(new ConfigValidationMessage("token", "The value {0} does not match the pattern {1}.",
+                        "pattern_violated", "s3cr3t-value", "[0-9]+"),
+                        new ConfigValidationMessage("host", "The value {0} does not match the pattern {1}.",
+                                "pattern_violated", "EXAMPLE", "[a-z.]+"))))
+                .when(configDescriptionValidatorMock).validate(any(), eq(CONFIG_DESCRIPTION_URI));
+
+        ConfigValidationException exception = assertThrows(ConfigValidationException.class,
+                () -> thingManager.resolveEffectiveConfiguration(thingTypeMock, THING_UID, raw));
+
+        assertEquals(Map.of("token", "reference_value_invalid", "host", "value_invalid"),
+                exception.getValidationMessageKeys());
+        assertEquals(Map.of("token", "The resolved value of the reference is not valid (pattern_violated).", "host",
+                "The value is not valid (pattern_violated)."), exception.getValidationMessages());
+    }
+
+    @Test
+    public void resolveEffectiveConfigurationKeepsMessagesWithoutReferencedKeys() {
+        ThingManagerImpl thingManager = createThingManager();
+        mockConfigDescription(
+                ConfigDescriptionParameterBuilder.create("host", Type.TEXT).withPattern("[a-z.]+").build());
+        Configuration raw = new Configuration(Map.of("host", "EXAMPLE"));
+        ConfigValidationException failure = new ConfigValidationException(mock(Bundle.class), translationProviderMock,
+                List.of(new ConfigValidationMessage("host", "The value {0} does not match the pattern {1}.",
+                        "pattern_violated", "EXAMPLE", "[a-z.]+")));
+        doThrow(failure).when(configDescriptionValidatorMock).validate(any(), eq(CONFIG_DESCRIPTION_URI));
+
+        ConfigValidationException exception = assertThrows(ConfigValidationException.class,
+                () -> thingManager.resolveEffectiveConfiguration(thingTypeMock, THING_UID, raw));
+
+        assertSame(failure, exception);
+    }
+
+    @Test
+    public void resolveEffectiveConfigurationWithoutConfigDescriptionOnlyResolves() {
+        ThingManagerImpl thingManager = createThingManager();
+        Configuration raw = new Configuration(Map.of("port", "${SECRET:port}"));
+        when(configurationResolverMock.resolve(raw, THING_UID.toString()))
+                .thenReturn(new Configuration(Map.of("port", "8080")));
+
+        Configuration effective = thingManager.resolveEffectiveConfiguration(null, THING_UID, raw);
+
+        assertEquals("8080", effective.get("port"));
+        verifyNoInteractions(configDescriptionValidatorMock);
+    }
+
+    private void mockConfigDescription(ConfigDescriptionParameter... parameters) {
+        when(thingTypeMock.getConfigDescriptionURI()).thenReturn(CONFIG_DESCRIPTION_URI);
+        when(configDescriptionRegistryMock.getConfigDescription(CONFIG_DESCRIPTION_URI)).thenReturn(
+                ConfigDescriptionBuilder.create(CONFIG_DESCRIPTION_URI).withParameters(List.of(parameters)).build());
     }
 }

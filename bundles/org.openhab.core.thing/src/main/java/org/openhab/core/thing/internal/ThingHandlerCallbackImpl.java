@@ -179,6 +179,18 @@ class ThingHandlerCallbackImpl implements ThingHandlerCallback {
     }
 
     @Override
+    public Configuration resolveConfiguration(Thing thing, Configuration configuration) {
+        ThingType thingType = thingManager.thingTypeRegistry.getThingType(thing.getThingTypeUID());
+        return thingManager.resolveEffectiveConfiguration(thingType, thing.getUID(), configuration);
+    }
+
+    @Override
+    public Configuration resolveConfiguration(Channel channel, Configuration configuration) {
+        ChannelType channelType = thingManager.channelTypeRegistry.getChannelType(channel.getChannelTypeUID());
+        return thingManager.resolveEffectiveConfiguration(channelType, channel.getUID(), configuration);
+    }
+
+    @Override
     public @Nullable ConfigDescription getConfigDescription(ChannelTypeUID channelTypeUID) {
         ChannelType channelType = thingManager.channelTypeRegistry.getChannelType(channelTypeUID);
         if (channelType != null) {

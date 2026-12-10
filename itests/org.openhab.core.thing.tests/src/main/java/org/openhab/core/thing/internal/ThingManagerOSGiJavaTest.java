@@ -19,6 +19,7 @@ import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.*;
 
+import java.math.BigDecimal;
 import java.net.URI;
 import java.util.List;
 import java.util.Locale;
@@ -41,6 +42,11 @@ import org.openhab.core.config.core.ConfigDescriptionParameter.Type;
 import org.openhab.core.config.core.ConfigDescriptionParameterBuilder;
 import org.openhab.core.config.core.ConfigDescriptionProvider;
 import org.openhab.core.config.core.Configuration;
+import org.openhab.core.config.core.validation.ConfigValidationException;
+import org.openhab.core.config.core.variable.VariableContext;
+import org.openhab.core.config.core.variable.VariableResolutionException;
+import org.openhab.core.config.core.variable.VariableResolutionException.Reason;
+import org.openhab.core.config.core.variable.VariableResolver;
 import org.openhab.core.items.ItemRegistry;
 import org.openhab.core.library.CoreItemFactory;
 import org.openhab.core.service.ReadyMarker;
@@ -95,6 +101,7 @@ import org.osgi.service.component.ComponentContext;
  *
  * @author Simon Kaufmann - Initial contribution
  * @author Christoph Weitkamp - Added preconfigured ChannelGroupBuilder
+ * @author Christopher Smith - Test resolution of variable references
  */
 @NonNullByDefault
 public class ThingManagerOSGiJavaTest extends JavaOSGiTest {
@@ -414,6 +421,78 @@ public class ThingManagerOSGiJavaTest extends JavaOSGiTest {
         // verify a satisfied config does not prevent it from getting initialized anymore
         assertThingStatus(Map.of(CONFIG_PARAM_NAME, "value"), Map.of(CONFIG_PARAM_NAME, "value"), ThingStatus.ONLINE,
                 ThingStatusDetail.NONE);
+    }
+
+    @Test
+    public void testResolveConfigurationThroughCallback() {
+        AtomicReference<@Nullable Configuration> effectiveConfiguration = new AtomicReference<>();
+        AtomicReference<@Nullable ConfigValidationException> validationFailure = new AtomicReference<>();
+        registerThingHandlerFactory(THING_TYPE_UID, thing -> new BaseThingHandler(thing) {
+            @Override
+            public void handleCommand(ChannelUID channelUID, Command command) {
+            }
+
+            @Override
+            public void initialize() {
+                ThingHandlerCallback callback = getCallback();
+                if (callback == null) {
+                    return;
+                }
+                try {
+                    effectiveConfiguration
+                            .set(callback.resolveConfiguration(getThing(), getThing().getConfiguration()));
+                    updateStatus(ThingStatus.ONLINE);
+                } catch (ConfigValidationException e) {
+                    validationFailure.set(e);
+                    updateStatus(ThingStatus.OFFLINE, ThingStatusDetail.CONFIGURATION_ERROR);
+                }
+            }
+        });
+
+        Map<String, String> secrets = Map.of("port", "8080", "token", "s3cr3t-value");
+        registerService(new VariableResolver() {
+            @Override
+            public String getNamespace() {
+                return "SECRET";
+            }
+
+            @Override
+            public String resolve(String expression, VariableContext context) {
+                String value = secrets.get(expression);
+                if (value == null) {
+                    throw new VariableResolutionException(Reason.NOT_FOUND, "SECRET", expression, context);
+                }
+                return value;
+            }
+        }, VariableResolver.class.getName());
+
+        ConfigDescriptionProvider mockConfigDescriptionProvider = mock(ConfigDescriptionProvider.class);
+        registerService(mockConfigDescriptionProvider, ConfigDescriptionProvider.class.getName());
+        when(mockConfigDescriptionProvider.getConfigDescription(eq(configDescriptionThing), any()))
+                .thenReturn(ConfigDescriptionBuilder.create(configDescriptionThing).withParameters(List.of(
+                        ConfigDescriptionParameterBuilder.create("port", Type.INTEGER).build(),
+                        ConfigDescriptionParameterBuilder.create("token", Type.TEXT).withPattern("[^-]*").build()))
+                        .build());
+
+        Thing validThing = ThingBuilder.create(THING_TYPE_UID, THING_UID)
+                .withConfiguration(new Configuration(Map.of("port", "${SECRET:port}"))).build();
+        managedThingProvider.add(validThing);
+        waitForAssert(() -> assertEquals(ThingStatus.ONLINE, validThing.getStatus()));
+        Configuration effective = effectiveConfiguration.get();
+        assertNotNull(effective);
+        assertEquals(new BigDecimal(8080), effective.get("port"));
+        assertEquals("${SECRET:port}", validThing.getConfiguration().get("port"));
+        managedThingProvider.remove(validThing.getUID());
+
+        Thing invalidThing = ThingBuilder.create(THING_TYPE_UID, THING_UID)
+                .withConfiguration(new Configuration(Map.of("token", "${SECRET:token}"))).build();
+        managedThingProvider.add(invalidThing);
+        waitForAssert(() -> assertEquals(ThingStatus.OFFLINE, invalidThing.getStatus()));
+        ConfigValidationException failure = validationFailure.get();
+        assertNotNull(failure);
+        assertEquals(Map.of("token", "reference_value_invalid"), failure.getValidationMessageKeys());
+        assertThat(failure.getValidationMessages(Locale.ENGLISH).toString(), not(containsString("s3cr3t")));
+        managedThingProvider.remove(invalidThing.getUID());
     }
 
     @Test
