@@ -754,6 +754,39 @@ public class ThingManagerImpl implements ReadyTracker, ThingManager, ThingTracke
     }
 
     /**
+     * Takes over a Thing whose handler disposed itself because its configuration cannot be resolved, see
+     * {@link ThingHandlerCallback#configurationUnresolvable(Thing)}. If the references can be resolved by now, the
+     * handler is initialized at once.
+     *
+     * @param thing the Thing whose handler was disposed
+     */
+    void handlerConfigurationUnresolvable(Thing thing) {
+        Lock lock = getLockForThing(thing.getUID());
+        lock.lock();
+        try {
+            if (!isHandlerRegistered(thing)) {
+                return;
+            }
+            RuntimeException unresolvable = findUnresolvableReference(thing,
+                    thingTypeRegistry.getThingType(thing.getThingTypeUID()));
+            if (unresolvable != null) {
+                if (thing instanceof Bridge bridge) {
+                    ThingHandlerFactory thingHandlerFactory = findThingHandlerFactory(thing.getThingTypeUID());
+                    if (thingHandlerFactory != null) {
+                        unregisterAndDisposeChildHandlers(bridge, thingHandlerFactory);
+                    }
+                }
+                holdUntilResolvable(thing, unresolvable);
+                return;
+            }
+            setThingStatus(thing, buildStatusInfo(ThingStatus.UNINITIALIZED, ThingStatusDetail.NONE));
+            initializeHandler(thing);
+        } finally {
+            lock.unlock();
+        }
+    }
+
+    /**
      * Keeps a Thing uninitialized until its variable references resolve. The Thing is retried when the resolvers
      * report a change, and after a delay that doubles with each failed attempt. A malformed reference is not retried,
      * because only a configuration change can fix it.

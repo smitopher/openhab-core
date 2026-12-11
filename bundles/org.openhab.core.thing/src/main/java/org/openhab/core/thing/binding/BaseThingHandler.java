@@ -125,7 +125,14 @@ public abstract class BaseThingHandler implements ThingHandler {
             // persist new configuration and reinitialize handler
             dispose();
             updateConfiguration(configuration);
-            initialize();
+            ThingHandlerCallback callback = this.callback;
+            if (callback != null && this.resolvedConfig == null
+                    && VariableReferences.containsReference(getRawConfig())) {
+                // the framework initializes the handler when the references can be resolved
+                callback.configurationUnresolvable(getThing());
+            } else {
+                initialize();
+            }
         } else {
             // persist new configuration and notify Thing Manager
             updateConfiguration(configuration);
@@ -256,8 +263,9 @@ public abstract class BaseThingHandler implements ThingHandler {
      * A reference that cannot be resolved does not fail the validation. {@link #updateConfiguration(Configuration)}
      * then handles it: a failed <code>${ENV:}</code> reference blocks the update, as before. A
      * <code>${SECRET:}</code> or <code>${ENCRYPTED:}</code> reference that cannot be resolved now, for example because
-     * the provider is not available, does not block it, and the handler cannot get its configuration until the
-     * reference resolves.
+     * the provider is not available, does not block it. The handler is then not initialized again, and the framework
+     * keeps the Thing uninitialized until the reference resolves, see
+     * {@link ThingHandlerCallback#configurationUnresolvable(Thing)}.
      *
      * @param configurationParameters the changed configuration parameters, which contain a reference
      * @throws ConfigValidationException if the resolved configuration does not match the configuration description

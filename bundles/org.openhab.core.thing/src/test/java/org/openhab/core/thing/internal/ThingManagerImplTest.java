@@ -617,6 +617,40 @@ public class ThingManagerImplTest extends JavaTest {
     }
 
     @Test
+    public void handlerWithUnresolvableConfigurationIsHeld() {
+        when(configurationResolverMock.resolve(any(), any()))
+                .thenReturn(new Configuration(Map.of("token", "resolved-token")));
+        ThingManagerImpl thingManager = createThingManagerWithStorage();
+        Thing thing = thingWithReference("${SECRET:token}");
+        ThingHandler handler = addWithHandler(thingManager, thing);
+        verify(handler).initialize();
+
+        reset(configurationResolverMock);
+        when(configurationResolverMock.resolve(any(), any()))
+                .thenThrow(new VariableResolutionException(Reason.UNAVAILABLE, "SECRET", "token"));
+        thingManager.handlerConfigurationUnresolvable(thing);
+
+        assertEquals(ThingStatus.UNINITIALIZED, thing.getStatus());
+        assertEquals(ThingStatusDetail.HANDLER_CONFIGURATION_PENDING, thing.getStatusInfo().getStatusDetail());
+        assertEquals(Duration.ofSeconds(10), thingManager.getResolutionRetryDelay(PENDING_THING_UID));
+        verify(handler, times(1)).initialize();
+    }
+
+    @Test
+    public void handlerWithResolvableConfigurationIsInitializedAgain() {
+        when(configurationResolverMock.resolve(any(), any()))
+                .thenReturn(new Configuration(Map.of("token", "resolved-token")));
+        ThingManagerImpl thingManager = createThingManagerWithStorage();
+        Thing thing = thingWithReference("${SECRET:token}");
+        ThingHandler handler = addWithHandler(thingManager, thing);
+
+        thingManager.handlerConfigurationUnresolvable(thing);
+
+        verify(handler, times(2)).initialize();
+        assertNull(thingManager.getResolutionRetryDelay(PENDING_THING_UID));
+    }
+
+    @Test
     public void removedThingStopsWaiting() {
         when(configurationResolverMock.resolve(any(), any()))
                 .thenThrow(new VariableResolutionException(Reason.UNAVAILABLE, "SECRET", "token"));

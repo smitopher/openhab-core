@@ -646,6 +646,53 @@ public class ThingManagerOSGiJavaTest extends JavaOSGiTest {
     }
 
     @Test
+    public void testConfigurationUpdateWaitsUntilResolverIsRegistered() {
+        AtomicReference<@Nullable Configuration> handlerConfiguration = new AtomicReference<>();
+        registerThingHandlerFactory(THING_TYPE_UID, thing -> new BaseThingHandler(thing) {
+            @Override
+            public void handleCommand(ChannelUID channelUID, Command command) {
+            }
+
+            @Override
+            public void initialize() {
+                handlerConfiguration.set(getConfig());
+                updateStatus(ThingStatus.ONLINE);
+            }
+        });
+
+        Thing thing = ThingBuilder.create(THING_TYPE_UID, THING_UID)
+                .withConfiguration(new Configuration(Map.of("host", "example.org"))).build();
+        managedThingProvider.add(thing);
+        waitForAssert(() -> assertEquals(ThingStatus.ONLINE, thing.getStatus()));
+
+        thingRegistry.updateConfiguration(THING_UID, Map.of("token", "${SECRET:token}"));
+        Thing updated = thingRegistry.get(THING_UID);
+        assertNotNull(updated);
+        waitForAssert(() -> {
+            assertEquals(ThingStatus.UNINITIALIZED, updated.getStatus());
+            assertEquals(ThingStatusDetail.HANDLER_CONFIGURATION_PENDING, updated.getStatusInfo().getStatusDetail());
+        });
+
+        registerService(new VariableResolver() {
+            @Override
+            public String getNamespace() {
+                return "SECRET";
+            }
+
+            @Override
+            public String resolve(String expression, VariableContext context) {
+                return "resolved-token";
+            }
+        }, VariableResolver.class.getName());
+
+        waitForAssert(() -> assertEquals(ThingStatus.ONLINE, updated.getStatus()));
+        Configuration configuration = handlerConfiguration.get();
+        assertNotNull(configuration);
+        assertEquals("resolved-token", configuration.get("token"));
+        managedThingProvider.remove(THING_UID);
+    }
+
+    @Test
     public void testChildHandlerInitializedReplacedUnitializedThing() {
         Semaphore childHandlerInitializedSemaphore = new Semaphore(1);
         Semaphore thingUpdatedSemapthore = new Semaphore(1);

@@ -49,6 +49,7 @@ import org.openhab.core.types.TimeSeries;
  * @author Christoph Weitkamp - Moved OSGI ServiceTracker from BaseThingHandler to ThingHandlerCallback
  * @author Christoph Weitkamp - Added preconfigured ChannelGroupBuilder
  * @author Christopher Smith - Added resolution of variable references
+ * @author Christopher Smith - Added handover of Things with unresolvable configurations
  */
 @NonNullByDefault
 public interface ThingHandlerCallback {
@@ -160,6 +161,22 @@ public interface ThingHandlerCallback {
         Configuration resolved = ConfigUtil.resolveVariables(configuration);
         validateConfigurationParameters(channel, resolved.getProperties());
         return resolved;
+    }
+
+    /**
+     * Informs the framework that the handler disposed itself and did not initialize again, because the configuration
+     * of the Thing contains a variable reference that cannot be resolved now. This happens, for example, when a
+     * configuration update refers to a secret whose provider is not available.
+     * <p>
+     * The framework keeps the Thing uninitialized with
+     * {@link org.openhab.core.thing.ThingStatusDetail#HANDLER_CONFIGURATION_PENDING} and
+     * initializes the handler when the reference can be resolved.
+     * <p>
+     * The default implementation does nothing.
+     *
+     * @param thing the Thing whose handler was disposed
+     */
+    default void configurationUnresolvable(Thing thing) {
     }
 
     /**

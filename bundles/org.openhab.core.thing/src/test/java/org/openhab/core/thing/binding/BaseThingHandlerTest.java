@@ -82,8 +82,11 @@ class BaseThingHandlerTest {
         public void handleCommand(ChannelUID channelUID, Command command) {
         }
 
+        private int initializeCount;
+
         @Override
         public void initialize() {
+            initializeCount++;
         }
 
         public void replaceThing(Thing thing) {
@@ -504,6 +507,33 @@ class BaseThingHandlerTest {
 
         verify(callback).thingUpdated(subject.getThing());
         assertEquals("${SECRET:token}", subject.getThing().getConfiguration().get("token"));
+    }
+
+    @Test
+    public void testHandleConfigurationUpdateHandsOverUnresolvableConfiguration() {
+        TestThingHandler subject = handlerWith(Map.of("host", "example.org"));
+        subject.getThing().setStatusInfo(new ThingStatusInfo(ThingStatus.ONLINE, ThingStatusDetail.NONE, null));
+        when(callback.resolveConfiguration(any(Thing.class), any(Configuration.class)))
+                .thenThrow(unavailable("SECRET", "token"));
+
+        subject.handleConfigurationUpdate(Map.of("token", "${SECRET:token}"));
+
+        verify(callback).configurationUnresolvable(subject.getThing());
+        assertEquals(0, subject.initializeCount);
+        assertEquals("${SECRET:token}", subject.getThing().getConfiguration().get("token"));
+    }
+
+    @Test
+    public void testHandleConfigurationUpdateReinitializesWithResolvableConfiguration() {
+        TestThingHandler subject = handlerWith(Map.of("host", "example.org"));
+        subject.getThing().setStatusInfo(new ThingStatusInfo(ThingStatus.ONLINE, ThingStatusDetail.NONE, null));
+        when(callback.resolveConfiguration(any(Thing.class), any(Configuration.class)))
+                .thenReturn(new Configuration(Map.of("host", "example.org", "token", "resolved-token")));
+
+        subject.handleConfigurationUpdate(Map.of("token", "${SECRET:token}"));
+
+        verify(callback, never()).configurationUnresolvable(any());
+        assertEquals(1, subject.initializeCount);
     }
 
     @Test

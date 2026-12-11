@@ -215,6 +215,11 @@ class ThingHandlerCallbackImpl implements ThingHandlerCallback {
     }
 
     @Override
+    public void configurationUnresolvable(Thing thing) {
+        thingManager.handlerConfigurationUnresolvable(thing);
+    }
+
+    @Override
     public void configurationUpdated(Thing thing) {
         if (!ThingHandlerHelper.isHandlerInitialized(thing)) {
             thingManager.initializeHandler(thing);
