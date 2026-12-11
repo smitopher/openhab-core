@@ -102,6 +102,7 @@ import org.osgi.service.component.ComponentContext;
  * @author Simon Kaufmann - Initial contribution
  * @author Christoph Weitkamp - Added preconfigured ChannelGroupBuilder
  * @author Christopher Smith - Test resolution of variable references
+ * @author Christopher Smith - Test Things that wait for their references
  */
 @NonNullByDefault
 public class ThingManagerOSGiJavaTest extends JavaOSGiTest {
@@ -487,11 +488,17 @@ public class ThingManagerOSGiJavaTest extends JavaOSGiTest {
         Thing invalidThing = ThingBuilder.create(THING_TYPE_UID, THING_UID)
                 .withConfiguration(new Configuration(Map.of("token", "${SECRET:token}"))).build();
         managedThingProvider.add(invalidThing);
-        waitForAssert(() -> assertEquals(ThingStatus.OFFLINE, invalidThing.getStatus()));
-        ConfigValidationException failure = validationFailure.get();
-        assertNotNull(failure);
-        assertEquals(Map.of("token", "reference_value_invalid"), failure.getValidationMessageKeys());
-        assertThat(failure.getValidationMessages(Locale.ENGLISH).toString(), not(containsString("s3cr3t")));
+        // the framework rejects the resolved value before the handler is initialized
+        waitForAssert(() -> {
+            assertEquals(ThingStatus.UNINITIALIZED, invalidThing.getStatus());
+            assertEquals(ThingStatusDetail.HANDLER_CONFIGURATION_PENDING,
+                    invalidThing.getStatusInfo().getStatusDetail());
+        });
+        String description = invalidThing.getStatusInfo().getDescription();
+        assertNotNull(description);
+        assertThat(description, containsString("token"));
+        assertThat(description, not(containsString("s3cr3t")));
+        assertNull(validationFailure.get());
         managedThingProvider.remove(invalidThing.getUID());
     }
 
@@ -516,6 +523,17 @@ public class ThingManagerOSGiJavaTest extends JavaOSGiTest {
                 .thenReturn(ConfigDescriptionBuilder.create(configDescriptionThing).withParameter(parameter).build());
         when(mockConfigDescriptionProvider.getConfigDescription(eq(configDescriptionChannel), any()))
                 .thenReturn(ConfigDescriptionBuilder.create(configDescriptionChannel).withParameter(parameter).build());
+        registerService(new VariableResolver() {
+            @Override
+            public String getNamespace() {
+                return "SECRET";
+            }
+
+            @Override
+            public String resolve(String expression, VariableContext context) {
+                return "8080";
+            }
+        }, VariableResolver.class.getName());
 
         // the value of a reference is known only after resolution, so the minimum does not block initialization
         assertThingStatus(Map.of(CONFIG_PARAM_NAME, "${ENV:PORT}"), Map.of(CONFIG_PARAM_NAME, "${SECRET:port}"),
@@ -574,11 +592,57 @@ public class ThingManagerOSGiJavaTest extends JavaOSGiTest {
         managedThingProvider.add(missingSecretThing);
         waitForAssert(() -> {
             assertEquals(ThingStatus.UNINITIALIZED, missingSecretThing.getStatus());
-            assertEquals(ThingStatusDetail.HANDLER_INITIALIZING_ERROR,
+            assertEquals(ThingStatusDetail.HANDLER_CONFIGURATION_PENDING,
                     missingSecretThing.getStatusInfo().getStatusDetail());
         });
         assertNull(handlerConfiguration.get());
         managedThingProvider.remove(missingSecretThing.getUID());
+    }
+
+    @Test
+    public void testThingWaitsUntilResolverIsRegistered() {
+        AtomicReference<@Nullable Configuration> handlerConfiguration = new AtomicReference<>();
+        registerThingHandlerFactory(THING_TYPE_UID, thing -> new BaseThingHandler(thing) {
+            @Override
+            public void handleCommand(ChannelUID channelUID, Command command) {
+            }
+
+            @Override
+            public void initialize() {
+                handlerConfiguration.set(getConfig());
+                updateStatus(ThingStatus.ONLINE);
+            }
+        });
+
+        Thing thing = ThingBuilder.create(THING_TYPE_UID, THING_UID)
+                .withConfiguration(new Configuration(Map.of("token", "${SECRET:token}"))).build();
+        managedThingProvider.add(thing);
+        waitForAssert(() -> {
+            assertEquals(ThingStatus.UNINITIALIZED, thing.getStatus());
+            assertEquals(ThingStatusDetail.HANDLER_CONFIGURATION_PENDING, thing.getStatusInfo().getStatusDetail());
+        });
+        String description = thing.getStatusInfo().getDescription();
+        assertNotNull(description);
+        assertTrue(description.contains("${SECRET:token}"), description);
+        assertNull(handlerConfiguration.get());
+
+        registerService(new VariableResolver() {
+            @Override
+            public String getNamespace() {
+                return "SECRET";
+            }
+
+            @Override
+            public String resolve(String expression, VariableContext context) {
+                return "resolved-token";
+            }
+        }, VariableResolver.class.getName());
+
+        waitForAssert(() -> assertEquals(ThingStatus.ONLINE, thing.getStatus()));
+        Configuration configuration = handlerConfiguration.get();
+        assertNotNull(configuration);
+        assertEquals("resolved-token", configuration.get("token"));
+        managedThingProvider.remove(thing.getUID());
     }
 
     @Test

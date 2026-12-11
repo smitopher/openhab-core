@@ -18,8 +18,10 @@ import static org.mockito.Mockito.*;
 import java.lang.reflect.Method;
 import java.math.BigDecimal;
 import java.net.URI;
+import java.time.Duration;
 import java.util.List;
 import java.util.Map;
+import java.util.function.Consumer;
 
 import org.eclipse.jdt.annotation.NonNullByDefault;
 import org.junit.jupiter.api.BeforeEach;
@@ -58,6 +60,7 @@ import org.openhab.core.thing.ThingTypeUID;
 import org.openhab.core.thing.ThingUID;
 import org.openhab.core.thing.binding.ThingHandler;
 import org.openhab.core.thing.binding.ThingHandlerFactory;
+import org.openhab.core.thing.binding.builder.ThingBuilder;
 import org.openhab.core.thing.i18n.ThingStatusInfoI18nLocalizationService;
 import org.openhab.core.thing.internal.ThingTracker.ThingTrackerEvent;
 import org.openhab.core.thing.internal.update.ThingUpdateInstructionReader;
@@ -73,6 +76,7 @@ import org.osgi.framework.BundleContext;
 /**
  * @author Simon Kaufmann - Initial contribution
  * @author Christopher Smith - Tests for effective configuration
+ * @author Christopher Smith - Tests for Things that wait for their references
  */
 @ExtendWith(MockitoExtension.class)
 @MockitoSettings(strictness = Strictness.LENIENT)
@@ -81,6 +85,7 @@ public class ThingManagerImplTest extends JavaTest {
 
     private static final URI CONFIG_DESCRIPTION_URI = URI.create("thing-type:test:thing");
     private static final ThingUID THING_UID = new ThingUID("test", "thing");
+    private static final ThingUID PENDING_THING_UID = new ThingUID("test", "type", "thing");
 
     private @Mock @NonNullByDefault({}) ChannelGroupTypeRegistry channelGroupTypeRegistryMock;
     private @Mock @NonNullByDefault({}) ChannelTypeRegistry channelTypeRegistryMock;
@@ -109,6 +114,7 @@ public class ThingManagerImplTest extends JavaTest {
     @BeforeEach
     public void setup() {
         when(thingMock.getUID()).thenReturn(new ThingUID("test", "thing"));
+        when(thingMock.getConfiguration()).thenReturn(new Configuration());
         when(thingMock.getStatusInfo())
                 .thenReturn(new ThingStatusInfo(ThingStatus.UNINITIALIZED, ThingStatusDetail.NONE, null));
         when(thingTypeMock.getConfigDescriptionURI()).thenReturn(null);
@@ -414,7 +420,7 @@ public class ThingManagerImplTest extends JavaTest {
         Configuration effective = thingManager.resolveEffectiveConfiguration(thingTypeMock, THING_UID, raw);
 
         assertEquals(raw.getProperties(), effective.getProperties());
-        verifyNoInteractions(configurationResolverMock);
+        verify(configurationResolverMock, never()).resolve(any(), any());
         verify(configDescriptionValidatorMock).validate(effective.getProperties(), CONFIG_DESCRIPTION_URI);
     }
 
@@ -492,5 +498,148 @@ public class ThingManagerImplTest extends JavaTest {
         when(thingTypeMock.getConfigDescriptionURI()).thenReturn(CONFIG_DESCRIPTION_URI);
         when(configDescriptionRegistryMock.getConfigDescription(CONFIG_DESCRIPTION_URI)).thenReturn(
                 ConfigDescriptionBuilder.create(CONFIG_DESCRIPTION_URI).withParameters(List.of(parameters)).build());
+    }
+
+    private Thing thingWithReference(String reference) {
+        return ThingBuilder.create(new ThingTypeUID("test", "type"), THING_UID.getId())
+                .withConfiguration(new Configuration(Map.of("token", reference))).build();
+    }
+
+    private ThingManagerImpl createThingManagerWithStorage() {
+        when(storageServiceMock.getStorage(any(), any())).thenReturn(storageMock);
+        return createThingManager();
+    }
+
+    @SuppressWarnings("unchecked")
+    private ThingHandler addWithHandler(ThingManagerImpl thingManager, Thing thing) {
+        when(thingTypeMock.getSupportedBridgeTypeUIDs()).thenReturn(List.of());
+        ThingHandler handler = mock(ThingHandler.class);
+        when(handler.getThing()).thenReturn(thing);
+        ThingHandlerFactory factory = mock(ThingHandlerFactory.class);
+        when(factory.supportsThingType(any())).thenReturn(true);
+        when(factory.registerHandler(any())).thenReturn(handler);
+        when(safeCallerMock.create(any(), any())).thenAnswer(invocation -> {
+            SafeCallerBuilder<Object> safeCallerBuilderMock = mock(SafeCallerBuilder.class);
+            when(safeCallerBuilderMock.onTimeout(any())).thenReturn(safeCallerBuilderMock);
+            when(safeCallerBuilderMock.onException(any())).thenReturn(safeCallerBuilderMock);
+            when(safeCallerBuilderMock.build()).thenReturn(invocation.getArgument(0));
+            return safeCallerBuilderMock;
+        });
+        thingManager.addThingHandlerFactory(factory);
+        thingManager.thingAdded(thing, ThingTrackerEvent.THING_ADDED);
+        return handler;
+    }
+
+    @SuppressWarnings("unchecked")
+    private Consumer<String> referencesChangedListener() {
+        ArgumentCaptor<Consumer<String>> captor = ArgumentCaptor.forClass(Consumer.class);
+        verify(configurationResolverMock).addChangeListener(captor.capture());
+        return captor.getValue();
+    }
+
+    @Test
+    public void thingWaitsForUnavailableReference() {
+        when(configurationResolverMock.resolve(any(), any()))
+                .thenThrow(new VariableResolutionException(Reason.UNAVAILABLE, "SECRET", "token"));
+        ThingManagerImpl thingManager = createThingManagerWithStorage();
+        Thing thing = thingWithReference("${SECRET:token}");
+
+        ThingHandler handler = addWithHandler(thingManager, thing);
+
+        assertEquals(ThingStatus.UNINITIALIZED, thing.getStatus());
+        assertEquals(ThingStatusDetail.HANDLER_CONFIGURATION_PENDING, thing.getStatusInfo().getStatusDetail());
+        String description = thing.getStatusInfo().getDescription();
+        assertNotNull(description);
+        assertTrue(description.contains("${SECRET:token}"), description);
+        verify(handler, never()).initialize();
+        assertEquals(Duration.ofSeconds(10), thingManager.getResolutionRetryDelay(PENDING_THING_UID));
+    }
+
+    @Test
+    public void thingWithMalformedReferenceIsNotRetried() {
+        when(configurationResolverMock.resolve(any(), any()))
+                .thenThrow(new VariableResolutionException(Reason.MALFORMED, "SECRET", "token"));
+        ThingManagerImpl thingManager = createThingManagerWithStorage();
+        Thing thing = thingWithReference("${SECRET:token}");
+
+        addWithHandler(thingManager, thing);
+
+        assertEquals(ThingStatusDetail.HANDLER_CONFIGURATION_PENDING, thing.getStatusInfo().getStatusDetail());
+        assertNull(thingManager.getResolutionRetryDelay(PENDING_THING_UID));
+    }
+
+    @Test
+    public void thingWithFailedEnvReferenceIsInitialized() {
+        when(configurationResolverMock.resolve(any(), any()))
+                .thenThrow(new VariableResolutionException(Reason.NOT_FOUND, "ENV", "MISSING"));
+        ThingManagerImpl thingManager = createThingManagerWithStorage();
+        Thing thing = thingWithReference("${ENV:MISSING}");
+
+        ThingHandler handler = addWithHandler(thingManager, thing);
+
+        verify(handler).initialize();
+        assertNull(thingManager.getResolutionRetryDelay(PENDING_THING_UID));
+    }
+
+    @Test
+    public void waitingThingIsInitializedWhenReferencesChange() {
+        when(configurationResolverMock.resolve(any(), any()))
+                .thenThrow(new VariableResolutionException(Reason.NO_RESOLVER, "SECRET", "token"));
+        ThingManagerImpl thingManager = createThingManagerWithStorage();
+        Thing thing = thingWithReference("${SECRET:token}");
+        ThingHandler handler = addWithHandler(thingManager, thing);
+        verify(handler, never()).initialize();
+        Consumer<String> listener = referencesChangedListener();
+
+        reset(configurationResolverMock);
+        when(configurationResolverMock.resolve(any(), any()))
+                .thenReturn(new Configuration(Map.of("token", "resolved-token")));
+        listener.accept("SECRET");
+
+        verify(handler, timeout(10000)).initialize();
+        waitForAssert(() -> assertNull(thingManager.getResolutionRetryDelay(PENDING_THING_UID)));
+    }
+
+    @Test
+    public void retryDelayDoublesWhileReferenceStaysUnavailable() {
+        when(configurationResolverMock.resolve(any(), any()))
+                .thenThrow(new VariableResolutionException(Reason.UNAVAILABLE, "SECRET", "token"));
+        ThingManagerImpl thingManager = createThingManagerWithStorage();
+        addWithHandler(thingManager, thingWithReference("${SECRET:token}"));
+        Consumer<String> listener = referencesChangedListener();
+
+        listener.accept("SECRET");
+        waitForAssert(
+                () -> assertEquals(Duration.ofSeconds(20), thingManager.getResolutionRetryDelay(PENDING_THING_UID)));
+        listener.accept("SECRET");
+        waitForAssert(
+                () -> assertEquals(Duration.ofSeconds(40), thingManager.getResolutionRetryDelay(PENDING_THING_UID)));
+    }
+
+    @Test
+    public void removedThingStopsWaiting() {
+        when(configurationResolverMock.resolve(any(), any()))
+                .thenThrow(new VariableResolutionException(Reason.UNAVAILABLE, "SECRET", "token"));
+        ThingManagerImpl thingManager = createThingManagerWithStorage();
+        Thing thing = thingWithReference("${SECRET:token}");
+        addWithHandler(thingManager, thing);
+
+        thingManager.thingRemoved(thing, ThingTrackerEvent.THING_REMOVED);
+
+        assertNull(thingManager.getResolutionRetryDelay(PENDING_THING_UID));
+    }
+
+    @Test
+    public void deactivateStopsListeningAndWaiting() {
+        when(configurationResolverMock.resolve(any(), any()))
+                .thenThrow(new VariableResolutionException(Reason.UNAVAILABLE, "SECRET", "token"));
+        ThingManagerImpl thingManager = createThingManagerWithStorage();
+        addWithHandler(thingManager, thingWithReference("${SECRET:token}"));
+        Consumer<String> listener = referencesChangedListener();
+
+        thingManager.deactivate();
+
+        verify(configurationResolverMock).removeChangeListener(listener);
+        assertNull(thingManager.getResolutionRetryDelay(PENDING_THING_UID));
     }
 }
