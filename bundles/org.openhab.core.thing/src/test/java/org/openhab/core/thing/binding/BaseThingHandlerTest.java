@@ -60,6 +60,7 @@ import ch.qos.logback.core.read.ListAppender;
  * @author Florian Hotze - Initial contribution
  * @author Christopher Smith - Tests that configuration logs show keys only
  * @author Christopher Smith - Tests for resolution through the framework
+ * @author Christopher Smith - Tests for resolved channel configurations
  */
 @Execution(ExecutionMode.SAME_THREAD)
 @ResourceLock(value = "org.openhab.core.config.core.ConfigUtil", mode = ResourceAccessMode.READ_WRITE)
@@ -521,5 +522,90 @@ class BaseThingHandlerTest {
         verify(callback).resolveConfiguration(channel, channel.getConfiguration());
         verify(callback, never()).validateConfigurationParameters(any(Channel.class), anyMap());
         verify(callback).thingUpdated(newThing);
+    }
+
+    private static final ChannelUID CHANNEL_UID = new ChannelUID(THING_UID, "channel");
+
+    public static class ChannelTestConfig {
+        public String key = "";
+    }
+
+    private TestThingHandler handlerWithChannel(Map<String, Object> channelConfiguration) {
+        Channel channel = ChannelBuilder.create(CHANNEL_UID).withConfiguration(new Configuration(channelConfiguration))
+                .build();
+        Thing thing = ThingBuilder.create(THING_TYPE_UID, THING_UID.getId()).withChannel(channel).build();
+        TestThingHandler subject = new TestThingHandler(thing);
+        subject.setCallback(callback);
+        return subject;
+    }
+
+    @Test
+    public void testGetChannelConfigResolvesThroughCallback() {
+        TestThingHandler subject = handlerWithChannel(Map.of("key", "${SECRET:key}"));
+        when(callback.resolveConfiguration(any(Channel.class), any(Configuration.class)))
+                .thenReturn(new Configuration(Map.of("key", "resolved-key")));
+
+        assertEquals("resolved-key", subject.getChannelConfig(CHANNEL_UID).get("key"));
+        assertEquals("resolved-key", subject.getChannelConfigAs(CHANNEL_UID, ChannelTestConfig.class).key);
+        Channel channel = subject.getThing().getChannel(CHANNEL_UID);
+        assertNotNull(channel);
+        assertEquals("${SECRET:key}", channel.getConfiguration().get("key"));
+        // the resolved configuration is cached
+        verify(callback, times(1)).resolveConfiguration(any(Channel.class), any(Configuration.class));
+    }
+
+    @Test
+    public void testGetChannelConfigWithoutReferencesDoesNotCallCallback() {
+        TestThingHandler subject = handlerWithChannel(Map.of("key", "value"));
+
+        assertEquals("value", subject.getChannelConfig(CHANNEL_UID).get("key"));
+        verifyNoInteractions(callback);
+    }
+
+    @Test
+    public void testGetChannelConfigRejectsUnknownChannel() {
+        TestThingHandler subject = handlerWithChannel(Map.of("key", "value"));
+
+        assertThrows(IllegalArgumentException.class,
+                () -> subject.getChannelConfig(new ChannelUID(THING_UID, "unknown")));
+    }
+
+    @Test
+    public void testGetChannelConfigThrowsWhenSecretCannotBeResolved() {
+        TestThingHandler subject = handlerWithChannel(Map.of("key", "${SECRET:key}"));
+        when(callback.resolveConfiguration(any(Channel.class), any(Configuration.class)))
+                .thenThrow(unavailable("SECRET", "key"));
+
+        assertThrows(VariableResolutionException.class, () -> subject.getChannelConfig(CHANNEL_UID));
+        // the failure is not cached, so a later call can succeed
+        reset(callback);
+        when(callback.resolveConfiguration(any(Channel.class), any(Configuration.class)))
+                .thenReturn(new Configuration(Map.of("key", "resolved-key")));
+        assertEquals("resolved-key", subject.getChannelConfig(CHANNEL_UID).get("key"));
+    }
+
+    @Test
+    public void testGetChannelConfigKeepsRawConfigWhenOnlyEnvFails() {
+        TestThingHandler subject = handlerWithChannel(Map.of("key", "${ENV:MISSING}"));
+        when(callback.resolveConfiguration(any(Channel.class), any(Configuration.class)))
+                .thenThrow(unavailable("ENV", "MISSING"));
+
+        assertEquals("${ENV:MISSING}", subject.getChannelConfig(CHANNEL_UID).get("key"));
+    }
+
+    @Test
+    public void testGetChannelConfigIsResolvedAgainAfterThingChange() {
+        TestThingHandler subject = handlerWithChannel(Map.of("key", "${SECRET:key}"));
+        when(callback.resolveConfiguration(any(Channel.class), any(Configuration.class)))
+                .thenReturn(new Configuration(Map.of("key", "first")));
+        assertEquals("first", subject.getChannelConfig(CHANNEL_UID).get("key"));
+
+        Channel changed = ChannelBuilder.create(CHANNEL_UID)
+                .withConfiguration(new Configuration(Map.of("key", "${SECRET:other}"))).build();
+        subject.replaceThing(subject.editThing().withoutChannel(CHANNEL_UID).withChannel(changed).build());
+        when(callback.resolveConfiguration(any(Channel.class), any(Configuration.class)))
+                .thenReturn(new Configuration(Map.of("key", "second")));
+
+        assertEquals("second", subject.getChannelConfig(CHANNEL_UID).get("key"));
     }
 }

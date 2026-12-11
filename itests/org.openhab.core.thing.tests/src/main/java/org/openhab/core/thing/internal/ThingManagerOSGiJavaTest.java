@@ -102,6 +102,7 @@ import org.osgi.service.component.ComponentContext;
  * @author Simon Kaufmann - Initial contribution
  * @author Christoph Weitkamp - Added preconfigured ChannelGroupBuilder
  * @author Christopher Smith - Test resolution of variable references
+ * @author Christopher Smith - Test resolved channel configurations
  */
 @NonNullByDefault
 public class ThingManagerOSGiJavaTest extends JavaOSGiTest {
@@ -579,6 +580,54 @@ public class ThingManagerOSGiJavaTest extends JavaOSGiTest {
         });
         assertNull(handlerConfiguration.get());
         managedThingProvider.remove(missingSecretThing.getUID());
+    }
+
+    @Test
+    public void testHandlerGetsResolvedChannelConfiguration() {
+        AtomicReference<@Nullable Configuration> channelConfiguration = new AtomicReference<>();
+        registerThingHandlerFactory(THING_TYPE_UID, thing -> new BaseThingHandler(thing) {
+            @Override
+            public void handleCommand(ChannelUID channelUID, Command command) {
+            }
+
+            @Override
+            public void initialize() {
+                channelConfiguration.set(getChannelConfig(CHANNEL_UID));
+                updateStatus(ThingStatus.ONLINE);
+            }
+        });
+
+        registerService(new VariableResolver() {
+            @Override
+            public String getNamespace() {
+                return "SECRET";
+            }
+
+            @Override
+            public String resolve(String expression, VariableContext context) {
+                return "8080";
+            }
+        }, VariableResolver.class.getName());
+
+        ConfigDescriptionProvider mockConfigDescriptionProvider = mock(ConfigDescriptionProvider.class);
+        registerService(mockConfigDescriptionProvider, ConfigDescriptionProvider.class.getName());
+        when(mockConfigDescriptionProvider.getConfigDescription(eq(configDescriptionChannel), any()))
+                .thenReturn(ConfigDescriptionBuilder.create(configDescriptionChannel)
+                        .withParameter(ConfigDescriptionParameterBuilder.create("port", Type.INTEGER).build()).build());
+
+        Thing thing = ThingBuilder.create(THING_TYPE_UID, THING_UID)
+                .withChannel(ChannelBuilder.create(CHANNEL_UID, CoreItemFactory.SWITCH).withType(CHANNEL_TYPE_UID)
+                        .withConfiguration(new Configuration(Map.of("port", "${SECRET:port}"))).build())
+                .build();
+        managedThingProvider.add(thing);
+        waitForAssert(() -> assertEquals(ThingStatus.ONLINE, thing.getStatus()));
+        Configuration configuration = channelConfiguration.get();
+        assertNotNull(configuration);
+        assertEquals(new BigDecimal(8080), configuration.get("port"));
+        Channel channel = thing.getChannel(CHANNEL_UID);
+        assertNotNull(channel);
+        assertEquals("${SECRET:port}", channel.getConfiguration().get("port"));
+        managedThingProvider.remove(thing.getUID());
     }
 
     @Test
