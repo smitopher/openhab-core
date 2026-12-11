@@ -57,6 +57,7 @@ public class KarafAddonService implements AddonService {
             entry(BINDING.getId(), DOCUMENTATION_URL_PREFIX + "bindings/%s/"), //
             entry(MISC.getId(), DOCUMENTATION_URL_PREFIX + "integrations/%s/"), //
             entry(PERSISTENCE.getId(), DOCUMENTATION_URL_PREFIX + "persistence/%s/"), //
+            entry(SECRETS.getId(), DOCUMENTATION_URL_PREFIX + "secrets/%s/"), //
             entry(TRANSFORMATION.getId(), DOCUMENTATION_URL_PREFIX + "transformations/%s/"), //
             entry(UI.getId(), DOCUMENTATION_URL_PREFIX + "ui/%s/"), //
             entry(VOICE.getId(), DOCUMENTATION_URL_PREFIX + "voice/%s/"));

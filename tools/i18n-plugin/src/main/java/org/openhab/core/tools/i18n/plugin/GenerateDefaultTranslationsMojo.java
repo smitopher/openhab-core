@@ -39,8 +39,8 @@ import org.openhab.core.config.core.ConfigDescription;
 @Mojo(name = "generate-default-translations", threadSafe = true)
 public class GenerateDefaultTranslationsMojo extends AbstractI18nMojo {
 
-    private static final Set<String> ADDON_TYPES = Set.of("automation", "binding", "io", "persistence", "transform",
-            "voice");
+    private static final Set<String> ADDON_TYPES = Set.of("automation", "binding", "io", "persistence", "secrets",
+            "transform", "voice");
 
     /**
      * The directory where the properties files will be generated

@@ -37,7 +37,8 @@ public class AddonInfoTest {
     public void rejectsUnknownTypeAndListsTheSupportedTypesInOrder() {
         IllegalArgumentException e = assertThrows(IllegalArgumentException.class,
                 () -> AddonInfo.builder("test", "unknown").withName("Test").withDescription("Test").build());
-        assertEquals("The type must be one of [automation, binding, misc, persistence, transformation, ui, voice]",
+        assertEquals(
+                "The type must be one of [automation, binding, misc, persistence, secrets, transformation, ui, voice]",
                 e.getMessage());
     }
 }

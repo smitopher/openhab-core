@@ -40,7 +40,7 @@ public class JarFileAddonServiceTest {
         try {
             assertEquals(
                     List.of("automation=Automation", "binding=Bindings", "misc=Misc", "persistence=Persistence",
-                            "transformation=Transformations", "ui=User Interfaces", "voice=Voice"),
+                            "secrets=Secrets", "transformation=Transformations", "ui=User Interfaces", "voice=Voice"),
                     service.getTypes(Locale.ENGLISH).stream().map(type -> type.getId() + "=" + type.getLabel())
                             .toList());
         } finally {

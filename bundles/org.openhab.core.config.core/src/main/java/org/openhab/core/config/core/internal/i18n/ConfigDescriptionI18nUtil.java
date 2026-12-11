@@ -40,8 +40,8 @@ public class ConfigDescriptionI18nUtil {
     private final TranslationProvider i18nProvider;
 
     private static final Pattern DELIMITER = Pattern.compile("[:=\\s]");
-    private static final Set<String> ADDON_TYPES = Set.of("automation", "binding", "io", "misc", "persistence", "voice",
-            "ui");
+    private static final Set<String> ADDON_TYPES = Set.of("automation", "binding", "io", "misc", "persistence",
+            "secrets", "voice", "ui");
 
     public ConfigDescriptionI18nUtil(TranslationProvider i18nProvider) {
         this.i18nProvider = i18nProvider;
