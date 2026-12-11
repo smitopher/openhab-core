@@ -1,0 +1,135 @@
+/*
+ * Copyright (c) 2010-2026 Contributors to the openHAB project
+ *
+ * See the NOTICE file(s) distributed with this work for additional
+ * information.
+ *
+ * This program and the accompanying materials are made available under the
+ * terms of the Eclipse Public License 2.0 which is available at
+ * http://www.eclipse.org/legal/epl-2.0
+ *
+ * SPDX-License-Identifier: EPL-2.0
+ */
+package org.openhab.core.secrets;
+
+import static org.junit.jupiter.api.Assertions.*;
+
+import java.util.Collection;
+import java.util.List;
+import java.util.Map;
+import java.util.Optional;
+import java.util.Set;
+import java.util.concurrent.CopyOnWriteArrayList;
+import java.util.function.Consumer;
+
+import org.eclipse.jdt.annotation.NonNullByDefault;
+import org.junit.jupiter.api.AfterEach;
+import org.junit.jupiter.api.BeforeEach;
+import org.junit.jupiter.api.Test;
+import org.openhab.core.config.core.Configuration;
+import org.openhab.core.config.core.variable.ConfigurationResolver;
+import org.openhab.core.config.core.variable.VariableResolutionException;
+import org.openhab.core.config.core.variable.VariableResolutionException.Reason;
+import org.openhab.core.test.java.JavaOSGiTest;
+
+/**
+ * Tests that <code>${SECRET:}</code> and <code>${ENCRYPTED:}</code> references resolve through provider services in
+ * an OSGi runtime.
+ *
+ * @author Christopher Smith - Initial contribution
+ */
+@NonNullByDefault
+public class SecretServiceOSGiTest extends JavaOSGiTest {
+
+    private static final String TARGET = "binding:type:thing";
+
+    private @NonNullByDefault({}) ConfigurationResolver configurationResolver;
+    private @NonNullByDefault({}) SecretService secretService;
+    private final List<String> notifications = new CopyOnWriteArrayList<>();
+    private final Consumer<String> listener = notifications::add;
+
+    @BeforeEach
+    public void setUp() {
+        configurationResolver = getService(ConfigurationResolver.class);
+        secretService = getService(SecretService.class);
+        assertNotNull(configurationResolver);
+        assertNotNull(secretService);
+        configurationResolver.addChangeListener(listener);
+    }
+
+    @AfterEach
+    public void tearDown() {
+        configurationResolver.removeChangeListener(listener);
+    }
+
+    private Reason failure(Configuration raw) {
+        return assertThrows(VariableResolutionException.class, () -> configurationResolver.resolve(raw, TARGET))
+                .getReason();
+    }
+
+    @Test
+    public void secretReferenceWaitsForProvider() {
+        Configuration raw = new Configuration(Map.of("password", "${SECRET:pw}"));
+
+        assertEquals(Reason.UNAVAILABLE, failure(raw));
+
+        registerService(new SecretProvider() {
+            @Override
+            public String getId() {
+                return "store";
+            }
+
+            @Override
+            public Optional<char[]> get(String name) {
+                return "pw".equals(name) ? Optional.of("s3cr3t".toCharArray()) : Optional.empty();
+            }
+
+            @Override
+            public Collection<SecretInfo> list() {
+                return List.of(new SecretInfo("pw", null));
+            }
+        }, SecretProvider.class.getName());
+
+        waitForAssert(() -> assertEquals(Set.of("store"), secretService.getSecretProviderIds()));
+        assertEquals("s3cr3t", configurationResolver.resolve(raw, TARGET).get("password"));
+        assertEquals(List.of("SECRET"), notifications);
+
+        unregisterService(SecretProvider.class.getName());
+
+        waitForAssert(() -> assertEquals(Reason.UNAVAILABLE, failure(raw)));
+        assertEquals(List.of("SECRET", "SECRET"), notifications);
+    }
+
+    @Test
+    public void encryptedReferenceIsBoundToParameter() throws SecretProviderException {
+        registerService(new EncryptionProvider() {
+            @Override
+            public String getId() {
+                return "vault";
+            }
+
+            @Override
+            public String encrypt(char[] plaintext, String context) {
+                return new StringBuilder(new String(plaintext)).reverse() + "|" + context;
+            }
+
+            @Override
+            public char[] decrypt(String ciphertext, String context) throws SecretProviderException {
+                int separator = ciphertext.lastIndexOf('|');
+                if (separator < 0 || !ciphertext.substring(separator + 1).equals(context)) {
+                    throw new DecryptionException("wrong context");
+                }
+                return new StringBuilder(ciphertext.substring(0, separator)).reverse().toString().toCharArray();
+            }
+        }, EncryptionProvider.class.getName());
+        waitForAssert(() -> assertEquals(Set.of("vault"), secretService.getEncryptionProviderIds()));
+
+        String reference = secretService.encrypt("vault", "s3cr3t".toCharArray(), TARGET + "/password");
+
+        assertEquals("s3cr3t", configurationResolver.resolve(new Configuration(Map.of("password", reference)), TARGET)
+                .get("password"));
+        assertEquals(Reason.DECRYPTION_FAILED, failure(new Configuration(Map.of("token", reference))));
+
+        unregisterService(EncryptionProvider.class.getName());
+    }
+}

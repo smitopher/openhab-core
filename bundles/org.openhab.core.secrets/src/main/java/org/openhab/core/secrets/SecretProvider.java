@@ -1,0 +1,99 @@
+/*
+ * Copyright (c) 2010-2026 Contributors to the openHAB project
+ *
+ * See the NOTICE file(s) distributed with this work for additional
+ * information.
+ *
+ * This program and the accompanying materials are made available under the
+ * terms of the Eclipse Public License 2.0 which is available at
+ * http://www.eclipse.org/legal/epl-2.0
+ *
+ * SPDX-License-Identifier: EPL-2.0
+ */
+package org.openhab.core.secrets;
+
+import java.net.URI;
+import java.util.Collection;
+import java.util.Optional;
+
+import org.eclipse.jdt.annotation.NonNullByDefault;
+
+/**
+ * A secrets store that resolves <code>${SECRET:name}</code> and <code>${SECRET:provider/name}</code> references.
+ * <p>
+ * Secrets add-ons register implementations as OSGi services. Core ships no implementation.
+ * <p>
+ * Values are passed as <code>char[]</code>, so the caller can clear them after use. A provider must not keep a
+ * reference to an array that it returns or receives. Implementations can be called from any thread and must be
+ * thread-safe. They must not log values or put them into exception messages.
+ *
+ * @author Christopher Smith - Initial contribution
+ */
+@NonNullByDefault
+public interface SecretProvider {
+
+    /**
+     * Returns the id of this provider. The id must match <code>[a-z0-9][a-z0-9_-]*</code> and must not change while
+     * the service is registered. A second provider with the same id is ignored.
+     *
+     * @return the provider id, for example <code>openbao</code>
+     */
+    String getId();
+
+    /**
+     * Reads a secret.
+     *
+     * @param name the name of the secret, without the provider id
+     * @return the value, or an empty {@link Optional} if the secret does not exist. The caller clears the array.
+     * @throws SecretProviderException if the store is not available at the moment. A provider must not report an
+     *             outage as a missing secret.
+     */
+    Optional<char[]> get(String name) throws SecretProviderException;
+
+    /**
+     * Lists the secrets in this store.
+     *
+     * @return the metadata of the secrets, without values
+     * @throws SecretProviderException if the store is not available at the moment
+     */
+    Collection<SecretInfo> list() throws SecretProviderException;
+
+    /**
+     * @return <code>true</code> if {@link #put(String, char[])} and {@link #remove(String)} are supported
+     */
+    default boolean isWritable() {
+        return false;
+    }
+
+    /**
+     * Creates or replaces a secret.
+     *
+     * @param name the name of the secret, without the provider id
+     * @param value the value. The caller clears the array after the call.
+     * @throws SecretProviderException if the store is not available at the moment
+     * @throws UnsupportedOperationException if the provider is not writable
+     */
+    default void put(String name, char[] value) throws SecretProviderException {
+        throw new UnsupportedOperationException();
+    }
+
+    /**
+     * Deletes a secret.
+     *
+     * @param name the name of the secret, without the provider id
+     * @throws SecretProviderException if the store is not available at the moment
+     * @throws UnsupportedOperationException if the provider is not writable
+     */
+    default void remove(String name) throws SecretProviderException {
+        throw new UnsupportedOperationException();
+    }
+
+    /**
+     * Returns the address of the web UI of the store, where a person can manage the secrets.
+     *
+     * @return the address, or an empty {@link Optional} if the store has no web UI
+     */
+    default Optional<URI> getManagementUrl() {
+        return Optional.empty();
+    }
+}
