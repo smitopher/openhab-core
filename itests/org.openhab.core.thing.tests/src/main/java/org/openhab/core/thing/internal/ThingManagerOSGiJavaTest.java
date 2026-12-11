@@ -444,7 +444,7 @@ public class ThingManagerOSGiJavaTest extends JavaOSGiTest {
                     updateStatus(ThingStatus.ONLINE);
                 } catch (ConfigValidationException e) {
                     validationFailure.set(e);
-                    updateStatus(ThingStatus.OFFLINE, ThingStatusDetail.CONFIGURATION_ERROR);
+                    updateStatus(ThingStatusDetail.CONFIGURATION_ERROR);
                 }
             }
         });
