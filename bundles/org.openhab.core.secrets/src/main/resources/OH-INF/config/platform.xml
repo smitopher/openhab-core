@@ -1,0 +1,30 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<config-description:config-descriptions
+	xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"
+	xmlns:config-description="https://openhab.org/schemas/config-description/v1.0.0"
+	xsi:schemaLocation="https://openhab.org/schemas/config-description/v1.0.0
+		https://openhab.org/schemas/config-description-1.0.0.xsd">
+
+	<config-description uri="system:secretsplatform">
+		<parameter name="backend" type="text">
+			<label>Backend</label>
+			<description>The hardware that seals the credentials of secrets add-ons. Without a backend, secrets add-ons
+				cannot
+				start.</description>
+			<options>
+				<option value="systemd-creds">systemd-creds (TPM)</option>
+			</options>
+			<limitToOptions>true</limitToOptions>
+		</parameter>
+		<parameter name="encryptedCredentialsDirectory" type="text">
+			<label>Encrypted Credentials Directory</label>
+			<description>The directory with the encrypted copies of the systemd credentials. openHAB reads them to check
+				that the
+				TPM protects each credential. Root owns the directory, and the openHAB user can read it but not
+				write to it.</description>
+			<default>/etc/credstore.openhab</default>
+			<advanced>true</advanced>
+		</parameter>
+	</config-description>
+
+</config-description:config-descriptions>
