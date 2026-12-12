@@ -12,21 +12,14 @@
  */
 package org.openhab.core.secrets.internal.platform;
 
-import java.io.IOException;
-import java.nio.ByteBuffer;
-import java.nio.channels.SeekableByteChannel;
 import java.nio.file.Files;
 import java.nio.file.LinkOption;
 import java.nio.file.NoSuchFileException;
 import java.nio.file.Path;
-import java.nio.file.StandardOpenOption;
-import java.nio.file.attribute.BasicFileAttributes;
-import java.util.Arrays;
 import java.util.Base64;
 import java.util.HexFormat;
 import java.util.Optional;
 import java.util.Set;
-import java.util.regex.Pattern;
 
 import org.eclipse.jdt.annotation.NonNullByDefault;
 import org.eclipse.jdt.annotation.Nullable;
@@ -54,8 +47,6 @@ class SystemdCredsBackend implements PlatformBackend {
     static final String CREDENTIALS_DIRECTORY_VARIABLE = "CREDENTIALS_DIRECTORY";
     static final String DEFAULT_ENCRYPTED_DIRECTORY_NAME = "/etc/credstore.openhab";
     static final Path DEFAULT_ENCRYPTED_DIRECTORY = Path.of(DEFAULT_ENCRYPTED_DIRECTORY_NAME);
-
-    private static final Pattern NAME_PATTERN = Pattern.compile("[A-Za-z0-9][A-Za-z0-9._-]{0,254}");
 
     // CREDENTIAL_SIZE_MAX in systemd's creds-util.h
     private static final int MAX_PLAINTEXT_SIZE = 1024 * 1024;
@@ -114,7 +105,7 @@ class SystemdCredsBackend implements PlatformBackend {
 
     @Override
     public Optional<byte[]> load(String name) throws PlatformKeyException {
-        checkName(name);
+        PlatformFiles.checkName(name);
         String directory = credentialsDirectory;
         if (directory == null) {
             throw new PlatformKeyException(CREDENTIALS_DIRECTORY_VARIABLE + " is not set");
@@ -129,26 +120,20 @@ class SystemdCredsBackend implements PlatformBackend {
             return Optional.empty();
         }
         checkSealedByTpm(name, encryptedPath);
-        return Optional.of(read(plaintextPath, MAX_PLAINTEXT_SIZE));
+        return Optional.of(PlatformFiles.read(plaintextPath, MAX_PLAINTEXT_SIZE));
     }
 
     @Override
     public void store(String name, byte[] plaintext) throws PlatformKeyException {
-        checkName(name);
+        PlatformFiles.checkName(name);
         throw new UnsupportedOperationException(
                 "The systemd-creds backend is read-only. An administrator encrypts credentials with systemd-creds.");
-    }
-
-    private static void checkName(String name) {
-        if (!NAME_PATTERN.matcher(name).matches()) {
-            throw new IllegalArgumentException("Invalid credential name '" + name + "'");
-        }
     }
 
     private void checkSealedByTpm(String name, Path encryptedPath) throws PlatformKeyException {
         byte[] encoded;
         try {
-            encoded = read(encryptedPath, MAX_ENCRYPTED_FILE_SIZE);
+            encoded = PlatformFiles.read(encryptedPath, MAX_ENCRYPTED_FILE_SIZE);
         } catch (PlatformKeyException e) {
             if (e.getCause() instanceof NoSuchFileException) {
                 throw new PlatformKeyException("No encrypted copy of the credential '" + name + "' in "
@@ -172,37 +157,6 @@ class SystemdCredsBackend implements PlatformBackend {
         if (!TPM_SEAL_TYPES.contains(sealType)) {
             throw new PlatformKeyException("The TPM alone does not protect the credential '" + name
                     + "'. Encrypt it with: systemd-creds encrypt --with-key=tpm2 --name=" + name);
-        }
-    }
-
-    private static byte[] read(Path path, int maxSize) throws PlatformKeyException {
-        try {
-            BasicFileAttributes attributes = Files.readAttributes(path, BasicFileAttributes.class,
-                    LinkOption.NOFOLLOW_LINKS);
-            if (!attributes.isRegularFile()) {
-                throw new PlatformKeyException("'" + path + "' is not a regular file");
-            }
-            try (SeekableByteChannel channel = Files.newByteChannel(path, StandardOpenOption.READ,
-                    LinkOption.NOFOLLOW_LINKS)) {
-                long size = channel.size();
-                if (size > maxSize) {
-                    throw new PlatformKeyException("'" + path + "' is larger than " + maxSize + " bytes");
-                }
-                byte[] content = new byte[(int) size];
-                ByteBuffer buffer = ByteBuffer.wrap(content);
-                int count;
-                do {
-                    count = channel.read(buffer);
-                } while (count >= 0 && buffer.hasRemaining());
-                if (buffer.hasRemaining()) {
-                    byte[] shorter = Arrays.copyOf(content, buffer.position());
-                    Arrays.fill(content, (byte) 0);
-                    return shorter;
-                }
-                return content;
-            }
-        } catch (IOException e) {
-            throw new PlatformKeyException("Cannot read '" + path + "'", e);
         }
     }
 }

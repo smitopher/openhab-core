@@ -17,6 +17,7 @@ import static org.mockito.ArgumentMatchers.*;
 import static org.mockito.Mockito.*;
 
 import java.io.IOException;
+import java.math.BigDecimal;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.Dictionary;
@@ -48,6 +49,7 @@ public class PlatformSecureStorageManagerTest {
     @SuppressWarnings("unchecked")
     private final ServiceRegistration<PlatformSecureStorage> registration = mock(ServiceRegistration.class);
     private @Nullable String credentialsDirectory;
+    private final SoftwareTokenKey token = new SoftwareTokenKey("secp256r1");
 
     @BeforeEach
     public void setUp() throws IOException {
@@ -59,7 +61,18 @@ public class PlatformSecureStorageManagerTest {
     private PlatformSecureStorageManager createManager(Map<String, Object> config) {
         return new PlatformSecureStorageManager(bundleContext, config,
                 variable -> SystemdCredsBackend.CREDENTIALS_DIRECTORY_VARIABLE.equals(variable) ? credentialsDirectory
-                        : null);
+                        : null,
+                tempDir.resolve("platform"), (library, slotListIndex, keyAlias, pin) -> token);
+    }
+
+    private Map<String, Object> pkcs11Config() throws IOException {
+        return Map.of(PlatformSecureStorageManager.CONFIG_BACKEND, Pkcs11Backend.ID,
+                PlatformSecureStorageManager.CONFIG_PKCS11_LIBRARY,
+                Files.writeString(tempDir.resolve("libykcs11.so"), "").toString(),
+                PlatformSecureStorageManager.CONFIG_PKCS11_SLOT_LIST_INDEX, new BigDecimal(0),
+                PlatformSecureStorageManager.CONFIG_PKCS11_KEY_ALIAS, "key",
+                PlatformSecureStorageManager.CONFIG_PKCS11_PIN_FILE,
+                Files.writeString(tempDir.resolve("pin"), "123456").toString());
     }
 
     @Test
@@ -116,5 +129,38 @@ public class PlatformSecureStorageManagerTest {
         doThrow(new IllegalStateException()).when(registration).unregister();
 
         assertDoesNotThrow(manager::deactivate);
+    }
+
+    @Test
+    public void registersPkcs11BackendAndClosesItOnDeactivation() throws IOException {
+        PlatformSecureStorageManager manager = createManager(pkcs11Config());
+
+        ArgumentCaptor<PlatformSecureStorage> storage = ArgumentCaptor.forClass(PlatformSecureStorage.class);
+        verify(bundleContext).registerService(eq(PlatformSecureStorage.class), storage.capture(), any());
+        assertEquals(Pkcs11Backend.ID, storage.getValue().getBackendId());
+
+        manager.deactivate();
+
+        verify(registration).unregister();
+        assertTrue(token.closed);
+    }
+
+    @Test
+    public void closesPkcs11BackendWhenRegistrationFails() throws IOException {
+        when(bundleContext.registerService(eq(PlatformSecureStorage.class), any(PlatformSecureStorage.class), any()))
+                .thenThrow(new IllegalStateException("The bundle is stopping"));
+        Map<String, Object> config = pkcs11Config();
+
+        assertThrows(IllegalStateException.class, () -> createManager(config));
+
+        assertTrue(token.closed);
+    }
+
+    @Test
+    public void registersNothingWhenPkcs11IsNotConfigured() {
+        createManager(Map.of(PlatformSecureStorageManager.CONFIG_BACKEND, Pkcs11Backend.ID));
+
+        verify(bundleContext, never()).registerService(eq(PlatformSecureStorage.class),
+                any(PlatformSecureStorage.class), any());
     }
 }

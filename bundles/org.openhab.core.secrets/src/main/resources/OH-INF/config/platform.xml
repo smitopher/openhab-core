@@ -13,6 +13,7 @@
 				start.</description>
 			<options>
 				<option value="systemd-creds">systemd-creds (TPM)</option>
+				<option value="pkcs11">PKCS#11 token (YubiKey PIV, HSM)</option>
 			</options>
 			<limitToOptions>true</limitToOptions>
 		</parameter>
@@ -24,6 +25,30 @@
 				write to it.</description>
 			<default>/etc/credstore.openhab</default>
 			<advanced>true</advanced>
+		</parameter>
+		<parameter name="pkcs11Library" type="text">
+			<label>PKCS#11 Library</label>
+			<description>The PKCS#11 library of the token, for example /usr/lib/x86_64-linux-gnu/libykcs11.so for a
+				YubiKey.</description>
+		</parameter>
+		<parameter name="pkcs11SlotListIndex" type="integer" min="0">
+			<label>PKCS#11 Slot List Index</label>
+			<description>The index of the token in the library's slot list.</description>
+			<default>0</default>
+			<advanced>true</advanced>
+		</parameter>
+		<parameter name="pkcs11KeyAlias" type="text">
+			<label>PKCS#11 Key Alias</label>
+			<description>The alias of the EC key and its certificate on the token, for example "X.509 Certificate for
+				Key
+				Management" for YubiKey PIV slot 9d.</description>
+		</parameter>
+		<parameter name="pkcs11PinFile" type="text">
+			<label>PKCS#11 PIN File</label>
+			<description>A file that holds the token PIN, readable only by the openHAB user. The PIN is useless without
+				the token.
+				openHAB logs in once at each start and after each configuration change, and each login with a wrong PIN uses one PIN
+				attempt.</description>
 		</parameter>
 	</config-description>
 

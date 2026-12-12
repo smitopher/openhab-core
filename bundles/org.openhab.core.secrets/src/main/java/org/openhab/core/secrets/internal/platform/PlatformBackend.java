@@ -32,4 +32,10 @@ interface PlatformBackend extends PlatformSecureStorage {
      */
     @Nullable
     String getUnavailableReason();
+
+    /**
+     * Releases the hardware. The manager calls this when it no longer uses the backend.
+     */
+    default void close() {
+    }
 }

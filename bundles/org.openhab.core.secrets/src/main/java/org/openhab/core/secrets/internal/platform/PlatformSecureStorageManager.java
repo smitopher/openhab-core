@@ -19,6 +19,7 @@ import java.util.function.Function;
 
 import org.eclipse.jdt.annotation.NonNullByDefault;
 import org.eclipse.jdt.annotation.Nullable;
+import org.openhab.core.OpenHAB;
 import org.openhab.core.config.core.ConfigurableService;
 import org.openhab.core.secrets.PlatformSecureStorage;
 import org.osgi.framework.BundleContext;
@@ -50,25 +51,36 @@ public class PlatformSecureStorageManager {
     static final String CONFIG_URI = "system:secretsplatform";
     static final String CONFIG_BACKEND = "backend";
     static final String CONFIG_ENCRYPTED_DIRECTORY = "encryptedCredentialsDirectory";
+    static final String CONFIG_PKCS11_LIBRARY = "pkcs11Library";
+    static final String CONFIG_PKCS11_SLOT_LIST_INDEX = "pkcs11SlotListIndex";
+    static final String CONFIG_PKCS11_KEY_ALIAS = "pkcs11KeyAlias";
+    static final String CONFIG_PKCS11_PIN_FILE = "pkcs11PinFile";
     static final String BACKEND_PROPERTY = "backend";
 
     private final Logger logger = LoggerFactory.getLogger(PlatformSecureStorageManager.class);
 
     private final BundleContext bundleContext;
     private final Function<String, @Nullable String> environment;
+    private final Path pkcs11Directory;
+    private final Pkcs11Backend.TokenOpener tokenOpener;
 
     // DS does not run activate, modified and deactivate at the same time
     private volatile @Nullable ServiceRegistration<PlatformSecureStorage> registration;
+    private volatile @Nullable PlatformBackend activeBackend;
 
     @Activate
     public PlatformSecureStorageManager(BundleContext bundleContext, Map<String, Object> config) {
-        this(bundleContext, config, System::getenv);
+        this(bundleContext, config, System::getenv, Path.of(OpenHAB.getUserDataFolder(), "secrets", "platform"),
+                Pkcs11Token::open);
     }
 
     PlatformSecureStorageManager(BundleContext bundleContext, Map<String, Object> config,
-            Function<String, @Nullable String> environment) {
+            Function<String, @Nullable String> environment, Path pkcs11Directory,
+            Pkcs11Backend.TokenOpener tokenOpener) {
         this.bundleContext = bundleContext;
         this.environment = environment;
+        this.pkcs11Directory = pkcs11Directory;
+        this.tokenOpener = tokenOpener;
         apply(config);
     }
 
@@ -96,12 +108,19 @@ public class PlatformSecureStorageManager {
         }
         String unavailableReason = backend.getUnavailableReason();
         if (unavailableReason != null) {
+            backend.close();
             logger.warn("Platform secure storage backend '{}' is not available: {}", backendId, unavailableReason);
             return;
         }
         Hashtable<String, Object> properties = new Hashtable<>();
         properties.put(BACKEND_PROPERTY, backendId);
-        registration = bundleContext.registerService(PlatformSecureStorage.class, backend, properties);
+        try {
+            registration = bundleContext.registerService(PlatformSecureStorage.class, backend, properties);
+        } catch (RuntimeException e) {
+            backend.close();
+            throw e;
+        }
+        activeBackend = backend;
         logger.debug("Registered platform secure storage with backend '{}'", backendId);
     }
 
@@ -111,6 +130,12 @@ public class PlatformSecureStorageManager {
             return new SystemdCredsBackend(environment.apply(SystemdCredsBackend.CREDENTIALS_DIRECTORY_VARIABLE),
                     encryptedDirectory != null ? Path.of(encryptedDirectory)
                             : SystemdCredsBackend.DEFAULT_ENCRYPTED_DIRECTORY);
+        }
+        if (Pkcs11Backend.ID.equals(backendId)) {
+            return new Pkcs11Backend(stringValue(config.get(CONFIG_PKCS11_LIBRARY)),
+                    stringValue(config.get(CONFIG_PKCS11_SLOT_LIST_INDEX)),
+                    stringValue(config.get(CONFIG_PKCS11_KEY_ALIAS)), stringValue(config.get(CONFIG_PKCS11_PIN_FILE)),
+                    pkcs11Directory, tokenOpener);
         }
         return null;
     }
@@ -125,6 +150,11 @@ public class PlatformSecureStorageManager {
                 // The framework unregisters the service itself when the bundle stops
                 logger.debug("Platform secure storage service was already unregistered");
             }
+        }
+        PlatformBackend backend = activeBackend;
+        activeBackend = null;
+        if (backend != null) {
+            backend.close();
         }
     }
 
