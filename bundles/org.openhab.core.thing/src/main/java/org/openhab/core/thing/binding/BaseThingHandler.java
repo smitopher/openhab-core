@@ -12,6 +12,7 @@
  */
 package org.openhab.core.thing.binding;
 
+import java.math.BigDecimal;
 import java.util.Collection;
 import java.util.Collections;
 import java.util.HashMap;
@@ -72,6 +73,7 @@ import org.slf4j.LoggerFactory;
  * @author Andrew Fiddian-Green - Added semanticEquipmentTag
  * @author Christopher Smith - Keep configuration values out of logs
  * @author Christopher Smith - Resolve variable references through the framework
+ * @author Christopher Smith - Keep variable references when the handler saves its configuration
  * @author Christopher Smith - Added resolved channel configurations
  */
 @NonNullByDefault
@@ -366,6 +368,59 @@ public abstract class BaseThingHandler implements ThingHandler {
             return collection.stream().anyMatch(BaseThingHandler::containsNonEnvReference);
         }
         return false;
+    }
+
+    /**
+     * Finds the keys of an updated configuration that hold the resolved value of a variable reference in the current
+     * configuration. This happens when a handler saves a configuration that it built from {@link #getConfig()}. The
+     * update must keep the reference, so a secret is never stored as plain text.
+     * <p>
+     * Any other value replaces the reference, because the user can change a reference to a literal value.
+     *
+     * @return the references to keep, by key
+     */
+    private Map<String, Object> findReferencesToKeep(Configuration updated, @Nullable ThingHandlerCallback callback) {
+        Thing thing;
+        Configuration current;
+        Configuration resolved;
+        synchronized (this) {
+            thing = this.thing;
+            current = new Configuration(thing.getConfiguration());
+            resolved = this.resolvedConfig;
+        }
+        Map<String, Object> candidates = new HashMap<>();
+        for (String key : updated.keySet()) {
+            Object reference = current.get(key);
+            Object value = updated.get(key);
+            if (VariableReferences.containsReference(reference) && !VariableReferences.containsReference(value)) {
+                candidates.put(key, Objects.requireNonNull(reference));
+            }
+        }
+        if (candidates.isEmpty()) {
+            return Map.of();
+        }
+        if (resolved == null) {
+            try {
+                resolved = resolve(thing, current, callback, false);
+            } catch (IllegalArgumentException | ConfigValidationException e) {
+                // getConfig() fails or returns the references, so the handler cannot hold resolved values
+                return Map.of();
+            }
+        }
+        Configuration resolvedCurrent = resolved;
+        candidates.keySet().removeIf(key -> !isSameValue(updated.get(key), resolvedCurrent.get(key)));
+        if (!candidates.isEmpty()) {
+            logger.debug("Kept the variable references of keys {} in the configuration of thing '{}'",
+                    candidates.keySet(), thing.getUID());
+        }
+        return candidates;
+    }
+
+    private static boolean isSameValue(@Nullable Object value, @Nullable Object other) {
+        if (value instanceof BigDecimal number && other instanceof BigDecimal otherNumber) {
+            return number.compareTo(otherNumber) == 0;
+        }
+        return Objects.equals(value, other);
     }
 
     /**
@@ -799,6 +854,9 @@ public abstract class BaseThingHandler implements ThingHandler {
      * {@link ThingHandlerCallback#validateConfigurationParameters(Thing, Map)}. It is also necessary to ensure that all
      * channel configurations are valid by calling
      * {@link ThingHandlerCallback#validateConfigurationParameters(Channel, Map)}.
+     * <p>
+     * If a configuration value is the resolved value of a variable reference in the current configuration, the
+     * reference is kept.
      *
      * @param thing thing, that was updated and should be persisted
      */
@@ -814,6 +872,7 @@ public abstract class BaseThingHandler implements ThingHandler {
                     this.getClass().getSimpleName(), thing.getUID());
             return;
         }
+        findReferencesToKeep(thing.getConfiguration(), callback).forEach(thing.getConfiguration()::put);
         @Nullable
         Configuration resolvedConfiguration;
         try {
@@ -879,6 +938,9 @@ public abstract class BaseThingHandler implements ThingHandler {
      *
      * Any method overriding this method has to make sure that only valid configurations are passed to the callback.
      * This can be achieved by calling {@link ThingHandlerCallback#validateConfigurationParameters(Thing, Map)}.
+     * <p>
+     * If a value is the resolved value of a variable reference in the current configuration, the reference is kept.
+     * This is the case for a configuration built from {@link #getConfig()}.
      *
      * @param configuration configuration, that was updated and should be persisted
      */
@@ -892,20 +954,26 @@ public abstract class BaseThingHandler implements ThingHandler {
                     this.getClass().getSimpleName());
             return;
         }
+        Map<String, Object> referencesToKeep = findReferencesToKeep(configuration, callback);
+        Configuration updated = configuration;
+        if (!referencesToKeep.isEmpty()) {
+            updated = new Configuration(configuration);
+            referencesToKeep.forEach(updated::put);
+        }
         @Nullable
         Configuration resolvedConfiguration;
         try {
-            resolvedConfiguration = resolve(this.thing, configuration, callback, true);
+            resolvedConfiguration = resolve(this.thing, updated, callback, true);
         } catch (VariableResolutionException e) {
             if (isEnvFailure(e)) {
-                logger.warn("Attempt to apply configuration (keys {}) on thing '{}' blocked: {}",
-                        configuration.keySet(), thing.getUID(), e.getMessage());
+                logger.warn("Attempt to apply configuration (keys {}) on thing '{}' blocked: {}", updated.keySet(),
+                        thing.getUID(), e.getMessage());
                 return;
             }
             // the update keeps the references; getConfig() reports the failure to the handler
             resolvedConfiguration = null;
         } catch (IllegalArgumentException e) {
-            logger.warn("Attempt to apply configuration (keys {}) on thing '{}' blocked: {}", configuration.keySet(),
+            logger.warn("Attempt to apply configuration (keys {}) on thing '{}' blocked: {}", updated.keySet(),
                     thing.getUID(), e.getMessage());
             return;
         } catch (ConfigValidationException e) {
@@ -917,7 +985,7 @@ public abstract class BaseThingHandler implements ThingHandler {
         try {
             synchronized (this) {
                 this.resolvedConfig = resolvedConfiguration;
-                this.thing.getConfiguration().setProperties(configuration.getProperties());
+                this.thing.getConfiguration().setProperties(updated.getProperties());
                 callback.thingUpdated(thing);
             }
         } catch (RuntimeException e) {

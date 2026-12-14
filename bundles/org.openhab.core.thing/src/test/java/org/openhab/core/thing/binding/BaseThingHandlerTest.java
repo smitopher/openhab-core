@@ -60,6 +60,7 @@ import ch.qos.logback.core.read.ListAppender;
  * @author Florian Hotze - Initial contribution
  * @author Christopher Smith - Tests that configuration logs show keys only
  * @author Christopher Smith - Tests for resolution through the framework
+ * @author Christopher Smith - Tests that saved configurations keep variable references
  * @author Christopher Smith - Tests for resolved channel configurations
  */
 @Execution(ExecutionMode.SAME_THREAD)
@@ -607,5 +608,81 @@ class BaseThingHandlerTest {
                 .thenReturn(new Configuration(Map.of("key", "second")));
 
         assertEquals("second", subject.getChannelConfig(CHANNEL_UID).get("key"));
+    }
+
+    @Test
+    public void testUpdateConfigurationKeepsReferencesOfResolvedValues() {
+        TestThingHandler subject = handlerWith(
+                Map.of("token", "${SECRET:token}", "port", "${ENV:PORT}", "host", "example.org"));
+        when(callback.resolveConfiguration(any(Thing.class), any(Configuration.class))).thenReturn(new Configuration(
+                Map.of("token", "resolved-token", "port", new BigDecimal(8080), "host", "example.org")));
+
+        Configuration configuration = subject.getConfig();
+        configuration.put("host", "example.com");
+        configuration.put("port", 8080);
+        subject.updateConfiguration(configuration);
+
+        Configuration saved = subject.getThing().getConfiguration();
+        assertEquals("${SECRET:token}", saved.get("token"));
+        assertEquals("${ENV:PORT}", saved.get("port"));
+        assertEquals("example.com", saved.get("host"));
+        verify(callback).thingUpdated(subject.getThing());
+    }
+
+    @Test
+    public void testUpdateConfigurationKeepsReferenceWithoutCachedResolution() {
+        TestThingHandler subject = handlerWith(Map.of("url", "https://${ENV:HOST}/api"));
+        when(callback.resolveConfiguration(any(Thing.class), any(Configuration.class)))
+                .thenReturn(new Configuration(Map.of("url", "https://example.org/api")));
+
+        subject.updateConfiguration(new Configuration(Map.of("url", "https://example.org/api")));
+
+        assertEquals("https://${ENV:HOST}/api", subject.getThing().getConfiguration().get("url"));
+    }
+
+    @Test
+    public void testUpdateConfigurationReplacesReferenceWithOtherValue() {
+        TestThingHandler subject = handlerWith(Map.of("token", "${SECRET:token}"));
+        when(callback.resolveConfiguration(any(Thing.class), any(Configuration.class)))
+                .thenReturn(new Configuration(Map.of("token", "resolved-token")));
+
+        subject.updateConfiguration(new Configuration(Map.of("token", "new-token")));
+
+        assertEquals("new-token", subject.getThing().getConfiguration().get("token"));
+    }
+
+    @Test
+    public void testUpdateConfigurationReplacesUnresolvableReference() {
+        TestThingHandler subject = handlerWith(Map.of("token", "${SECRET:token}"));
+        when(callback.resolveConfiguration(any(Thing.class), any(Configuration.class)))
+                .thenThrow(unavailable("SECRET", "token"));
+
+        subject.updateConfiguration(new Configuration(Map.of("token", "new-token")));
+
+        assertEquals("new-token", subject.getThing().getConfiguration().get("token"));
+    }
+
+    @Test
+    public void testHandleConfigurationUpdateReplacesReferenceWithLiteral() {
+        TestThingHandler subject = handlerWith(Map.of("token", "${SECRET:token}"));
+        when(callback.resolveConfiguration(any(Thing.class), any(Configuration.class)))
+                .thenReturn(new Configuration(Map.of("token", "resolved-token")));
+
+        subject.handleConfigurationUpdate(Map.of("token", "new-token"));
+
+        assertEquals("new-token", subject.getThing().getConfiguration().get("token"));
+    }
+
+    @Test
+    public void testUpdateThingKeepsReferencesOfResolvedValues() {
+        TestThingHandler subject = handlerWith(Map.of("token", "${SECRET:token}"));
+        when(callback.resolveConfiguration(any(Thing.class), any(Configuration.class)))
+                .thenReturn(new Configuration(Map.of("token", "resolved-token")));
+
+        Thing newThing = subject.editThing().withConfiguration(subject.getConfig()).build();
+        subject.updateThing(newThing);
+
+        verify(callback).thingUpdated(newThing);
+        assertEquals("${SECRET:token}", subject.getThing().getConfiguration().get("token"));
     }
 }

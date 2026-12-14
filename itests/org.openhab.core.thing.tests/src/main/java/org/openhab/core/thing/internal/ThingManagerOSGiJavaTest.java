@@ -102,6 +102,7 @@ import org.osgi.service.component.ComponentContext;
  * @author Simon Kaufmann - Initial contribution
  * @author Christoph Weitkamp - Added preconfigured ChannelGroupBuilder
  * @author Christopher Smith - Test resolution of variable references
+ * @author Christopher Smith - Test that saved configurations keep variable references
  * @author Christopher Smith - Test resolved channel configurations
  */
 @NonNullByDefault
@@ -580,6 +581,53 @@ public class ThingManagerOSGiJavaTest extends JavaOSGiTest {
         });
         assertNull(handlerConfiguration.get());
         managedThingProvider.remove(missingSecretThing.getUID());
+    }
+
+    @Test
+    public void testHandlerSavesConfigurationWithReferences() {
+        registerThingHandlerFactory(THING_TYPE_UID, thing -> new BaseThingHandler(thing) {
+            @Override
+            public void handleCommand(ChannelUID channelUID, Command command) {
+            }
+
+            @Override
+            public void initialize() {
+                Configuration configuration = getConfig();
+                configuration.put("host", "example.com");
+                updateConfiguration(configuration);
+                updateStatus(ThingStatus.ONLINE);
+            }
+        });
+
+        registerService(new VariableResolver() {
+            @Override
+            public String getNamespace() {
+                return "SECRET";
+            }
+
+            @Override
+            public String resolve(String expression, VariableContext context) {
+                return "8080";
+            }
+        }, VariableResolver.class.getName());
+
+        ConfigDescriptionProvider mockConfigDescriptionProvider = mock(ConfigDescriptionProvider.class);
+        registerService(mockConfigDescriptionProvider, ConfigDescriptionProvider.class.getName());
+        when(mockConfigDescriptionProvider.getConfigDescription(eq(configDescriptionThing), any()))
+                .thenReturn(ConfigDescriptionBuilder.create(configDescriptionThing)
+                        .withParameter(ConfigDescriptionParameterBuilder.create("port", Type.INTEGER).build())
+                        .withParameter(ConfigDescriptionParameterBuilder.create("host", Type.TEXT).build()).build());
+
+        Thing thing = ThingBuilder.create(THING_TYPE_UID, THING_UID)
+                .withConfiguration(new Configuration(Map.of("port", "${SECRET:port}", "host", "example.org"))).build();
+        managedThingProvider.add(thing);
+        waitForAssert(() -> assertEquals(ThingStatus.ONLINE, thing.getStatus()));
+
+        Thing stored = managedThingProvider.get(THING_UID);
+        assertNotNull(stored);
+        assertEquals("${SECRET:port}", stored.getConfiguration().get("port"));
+        assertEquals("example.com", stored.getConfiguration().get("host"));
+        managedThingProvider.remove(THING_UID);
     }
 
     @Test
