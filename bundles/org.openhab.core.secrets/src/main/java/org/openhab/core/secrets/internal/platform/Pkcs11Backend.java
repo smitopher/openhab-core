@@ -13,13 +13,8 @@
 package org.openhab.core.secrets.internal.platform;
 
 import java.io.IOException;
-import java.io.InputStream;
 import java.nio.ByteBuffer;
-import java.nio.CharBuffer;
 import java.nio.channels.FileChannel;
-import java.nio.charset.CharacterCodingException;
-import java.nio.charset.CodingErrorAction;
-import java.nio.charset.StandardCharsets;
 import java.nio.file.FileSystems;
 import java.nio.file.Files;
 import java.nio.file.LinkOption;
@@ -44,7 +39,7 @@ import org.slf4j.LoggerFactory;
  * Seals values with an EC key on a PKCS#11 token, such as a YubiKey PIV slot or an HSM, and stores the blobs in a
  * directory.
  * <p>
- * The token needs a PIN, which openHAB reads from a file. The PIN is useless without the token, and the private key
+ * The token needs a PIN, which {@link Pkcs11Pin} reads. The PIN is useless without the token, and the private key
  * never leaves the token. The backend logs in once, when the manager checks whether it is available, and never retries
  * a refused PIN, because each failed login uses one of the token's PIN attempts.
  * <p>
@@ -61,7 +56,6 @@ class Pkcs11Backend implements PlatformBackend {
 
     // The header of a blob is far below 4 KiB for every supported curve
     private static final int MAX_BLOB_SIZE = MAX_PLAINTEXT_SIZE + 4096;
-    private static final long MAX_PIN_FILE_SIZE = 256;
 
     /**
      * Opens a token key. The default is {@link Pkcs11Token#open}.
@@ -71,12 +65,20 @@ class Pkcs11Backend implements PlatformBackend {
         TokenKey open(Path library, int slotListIndex, String keyAlias, char[] pin) throws PlatformKeyException;
     }
 
+    /**
+     * Reads the PIN. The backend clears it after the login.
+     */
+    @FunctionalInterface
+    interface PinReader {
+        char[] read() throws PlatformKeyException;
+    }
+
     private final Logger logger = LoggerFactory.getLogger(Pkcs11Backend.class);
 
     private final @Nullable String library;
     private final @Nullable String slotListIndex;
     private final @Nullable String keyAlias;
-    private final @Nullable String pinFile;
+    private final PinReader pinReader;
     private final Path directory;
     private final TokenOpener opener;
 
@@ -88,16 +90,16 @@ class Pkcs11Backend implements PlatformBackend {
      * @param library the path of the PKCS#11 library
      * @param slotListIndex the index of the token's slot, or <code>null</code> for the first slot
      * @param keyAlias the alias of the EC key and its certificate on the token
-     * @param pinFile the path of a file that holds the PIN
+     * @param pinReader reads the PIN
      * @param directory the directory for the sealed blobs
      * @param opener opens the token
      */
     Pkcs11Backend(@Nullable String library, @Nullable String slotListIndex, @Nullable String keyAlias,
-            @Nullable String pinFile, Path directory, TokenOpener opener) {
+            PinReader pinReader, Path directory, TokenOpener opener) {
         this.library = library;
         this.slotListIndex = slotListIndex;
         this.keyAlias = keyAlias;
-        this.pinFile = pinFile;
+        this.pinReader = pinReader;
         this.directory = directory;
         this.opener = opener;
     }
@@ -127,7 +129,6 @@ class Pkcs11Backend implements PlatformBackend {
     private @Nullable String connect() {
         String library = this.library;
         String keyAlias = this.keyAlias;
-        String pinFile = this.pinFile;
         String slotListIndex = this.slotListIndex;
         if (library == null) {
             return "No PKCS#11 library is configured";
@@ -151,16 +152,9 @@ class Pkcs11Backend implements PlatformBackend {
         if (keyAlias == null) {
             return "No key alias is configured";
         }
-        if (pinFile == null) {
-            return "No PIN file is configured";
-        }
-        Path pinPath = Path.of(pinFile);
-        if (!pinPath.isAbsolute()) {
-            return "The PIN file '" + pinFile + "' is not an absolute path";
-        }
         char[] pin;
         try {
-            pin = readPin(pinPath);
+            pin = pinReader.read();
         } catch (PlatformKeyException e) {
             return describe(e);
         }
@@ -191,50 +185,6 @@ class Pkcs11Backend implements PlatformBackend {
             description.append(message);
         }
         return description.isEmpty() ? throwable.getClass().getSimpleName() : description.toString();
-    }
-
-    /**
-     * Reads the PIN as UTF-8. Line breaks at the end are removed. Links are followed, because container runtimes
-     * provide secret files through links.
-     */
-    static char[] readPin(Path pinFile) throws PlatformKeyException {
-        byte[] content;
-        try {
-            if (!Files.isRegularFile(pinFile)) {
-                throw new PlatformKeyException("The PIN file '" + pinFile + "' does not exist");
-            }
-            if (Files.size(pinFile) > MAX_PIN_FILE_SIZE) {
-                throw new PlatformKeyException(
-                        "The PIN file '" + pinFile + "' is larger than " + MAX_PIN_FILE_SIZE + " bytes");
-            }
-            try (InputStream in = Files.newInputStream(pinFile)) {
-                content = in.readNBytes((int) MAX_PIN_FILE_SIZE);
-            }
-        } catch (IOException e) {
-            throw new PlatformKeyException("Cannot read the PIN file '" + pinFile + "'", e);
-        }
-        CharBuffer chars = null;
-        try {
-            chars = StandardCharsets.UTF_8.newDecoder().onMalformedInput(CodingErrorAction.REPORT)
-                    .onUnmappableCharacter(CodingErrorAction.REPORT).decode(ByteBuffer.wrap(content));
-            int length = chars.remaining();
-            while (length > 0 && (chars.get(length - 1) == '\n' || chars.get(length - 1) == '\r')) {
-                length--;
-            }
-            if (length == 0) {
-                throw new PlatformKeyException("The PIN file '" + pinFile + "' is empty");
-            }
-            char[] pin = new char[length];
-            chars.get(pin);
-            return pin;
-        } catch (CharacterCodingException e) {
-            throw new PlatformKeyException("The PIN file '" + pinFile + "' is not UTF-8 text", e);
-        } finally {
-            Arrays.fill(content, (byte) 0);
-            if (chars != null && chars.hasArray()) {
-                Arrays.fill(chars.array(), '\0');
-            }
-        }
     }
 
     @Override

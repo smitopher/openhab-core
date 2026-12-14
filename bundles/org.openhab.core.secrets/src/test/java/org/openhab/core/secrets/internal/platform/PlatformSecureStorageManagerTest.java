@@ -20,7 +20,10 @@ import java.io.IOException;
 import java.math.BigDecimal;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.util.ArrayList;
 import java.util.Dictionary;
+import java.util.HashMap;
+import java.util.List;
 import java.util.Map;
 
 import org.eclipse.jdt.annotation.NonNullByDefault;
@@ -50,6 +53,8 @@ public class PlatformSecureStorageManagerTest {
     private final ServiceRegistration<PlatformSecureStorage> registration = mock(ServiceRegistration.class);
     private @Nullable String credentialsDirectory;
     private final SoftwareTokenKey token = new SoftwareTokenKey("secp256r1");
+    private final List<String> pins = new ArrayList<>();
+    private boolean tpmCanSealPin;
 
     @BeforeEach
     public void setUp() throws IOException {
@@ -62,7 +67,10 @@ public class PlatformSecureStorageManagerTest {
         return new PlatformSecureStorageManager(bundleContext, config,
                 variable -> SystemdCredsBackend.CREDENTIALS_DIRECTORY_VARIABLE.equals(variable) ? credentialsDirectory
                         : null,
-                tempDir.resolve("platform"), (library, slotListIndex, keyAlias, pin) -> token);
+                tempDir.resolve("platform"), (library, slotListIndex, keyAlias, pin) -> {
+                    pins.add(new String(pin));
+                    return token;
+                }, () -> tpmCanSealPin);
     }
 
     private Map<String, Object> pkcs11Config() throws IOException {
@@ -154,6 +162,35 @@ public class PlatformSecureStorageManagerTest {
         assertThrows(IllegalStateException.class, () -> createManager(config));
 
         assertTrue(token.closed);
+    }
+
+    @Test
+    public void readsPkcs11PinFromTpmCredentialOnHostWithTpm() throws IOException {
+        tpmCanSealPin = true;
+        Path encryptedDirectory = Files.createDirectory(tempDir.resolve("credstore.openhab"));
+        Files.writeString(encryptedDirectory.resolve("pkcs11-pin"),
+                SystemdCredsBackendTest.encryptedCredential(SystemdCredsBackendTest.BY_TPM2_HMAC));
+        Files.writeString(Path.of(String.valueOf(credentialsDirectory)).resolve("pkcs11-pin"), "654321\n");
+        Map<String, Object> config = new HashMap<>(pkcs11Config());
+        config.remove(PlatformSecureStorageManager.CONFIG_PKCS11_PIN_FILE);
+        config.put(PlatformSecureStorageManager.CONFIG_PKCS11_PIN_CREDENTIAL, "pkcs11-pin");
+        config.put(PlatformSecureStorageManager.CONFIG_ENCRYPTED_DIRECTORY, encryptedDirectory.toString());
+
+        createManager(config);
+
+        assertEquals(List.of("654321"), pins);
+        verify(bundleContext).registerService(eq(PlatformSecureStorage.class), any(PlatformSecureStorage.class), any());
+    }
+
+    @Test
+    public void registersNothingForPkcs11PinFileOnHostWithTpm() throws IOException {
+        tpmCanSealPin = true;
+
+        createManager(pkcs11Config());
+
+        assertTrue(pins.isEmpty());
+        verify(bundleContext, never()).registerService(eq(PlatformSecureStorage.class),
+                any(PlatformSecureStorage.class), any());
     }
 
     @Test

@@ -15,6 +15,7 @@ package org.openhab.core.secrets.internal.platform;
 import java.nio.file.Path;
 import java.util.Hashtable;
 import java.util.Map;
+import java.util.function.BooleanSupplier;
 import java.util.function.Function;
 
 import org.eclipse.jdt.annotation.NonNullByDefault;
@@ -55,6 +56,7 @@ public class PlatformSecureStorageManager {
     static final String CONFIG_PKCS11_SLOT_LIST_INDEX = "pkcs11SlotListIndex";
     static final String CONFIG_PKCS11_KEY_ALIAS = "pkcs11KeyAlias";
     static final String CONFIG_PKCS11_PIN_FILE = "pkcs11PinFile";
+    static final String CONFIG_PKCS11_PIN_CREDENTIAL = "pkcs11PinCredential";
     static final String BACKEND_PROPERTY = "backend";
 
     private final Logger logger = LoggerFactory.getLogger(PlatformSecureStorageManager.class);
@@ -63,6 +65,7 @@ public class PlatformSecureStorageManager {
     private final Function<String, @Nullable String> environment;
     private final Path pkcs11Directory;
     private final Pkcs11Backend.TokenOpener tokenOpener;
+    private final BooleanSupplier tpmCanSealPin;
 
     // DS does not run activate, modified and deactivate at the same time
     private volatile @Nullable ServiceRegistration<PlatformSecureStorage> registration;
@@ -71,16 +74,17 @@ public class PlatformSecureStorageManager {
     @Activate
     public PlatformSecureStorageManager(BundleContext bundleContext, Map<String, Object> config) {
         this(bundleContext, config, System::getenv, Path.of(OpenHAB.getUserDataFolder(), "secrets", "platform"),
-                Pkcs11Token::open);
+                Pkcs11Token::open, () -> Pkcs11Pin.tpmCanSealPin(Path.of("/")));
     }
 
     PlatformSecureStorageManager(BundleContext bundleContext, Map<String, Object> config,
-            Function<String, @Nullable String> environment, Path pkcs11Directory,
-            Pkcs11Backend.TokenOpener tokenOpener) {
+            Function<String, @Nullable String> environment, Path pkcs11Directory, Pkcs11Backend.TokenOpener tokenOpener,
+            BooleanSupplier tpmCanSealPin) {
         this.bundleContext = bundleContext;
         this.environment = environment;
         this.pkcs11Directory = pkcs11Directory;
         this.tokenOpener = tokenOpener;
+        this.tpmCanSealPin = tpmCanSealPin;
         apply(config);
     }
 
@@ -126,18 +130,26 @@ public class PlatformSecureStorageManager {
 
     private @Nullable PlatformBackend createBackend(String backendId, Map<String, Object> config) {
         if (SystemdCredsBackend.ID.equals(backendId)) {
-            String encryptedDirectory = stringValue(config.get(CONFIG_ENCRYPTED_DIRECTORY));
-            return new SystemdCredsBackend(environment.apply(SystemdCredsBackend.CREDENTIALS_DIRECTORY_VARIABLE),
-                    encryptedDirectory != null ? Path.of(encryptedDirectory)
-                            : SystemdCredsBackend.DEFAULT_ENCRYPTED_DIRECTORY);
+            return createSystemdCredsBackend(config);
         }
         if (Pkcs11Backend.ID.equals(backendId)) {
+            String pinFile = stringValue(config.get(CONFIG_PKCS11_PIN_FILE));
+            String pinCredential = stringValue(config.get(CONFIG_PKCS11_PIN_CREDENTIAL));
+            SystemdCredsBackend credentials = createSystemdCredsBackend(config);
             return new Pkcs11Backend(stringValue(config.get(CONFIG_PKCS11_LIBRARY)),
                     stringValue(config.get(CONFIG_PKCS11_SLOT_LIST_INDEX)),
-                    stringValue(config.get(CONFIG_PKCS11_KEY_ALIAS)), stringValue(config.get(CONFIG_PKCS11_PIN_FILE)),
+                    stringValue(config.get(CONFIG_PKCS11_KEY_ALIAS)),
+                    () -> Pkcs11Pin.read(pinFile, pinCredential, credentials, tpmCanSealPin.getAsBoolean()),
                     pkcs11Directory, tokenOpener);
         }
         return null;
+    }
+
+    private SystemdCredsBackend createSystemdCredsBackend(Map<String, Object> config) {
+        String encryptedDirectory = stringValue(config.get(CONFIG_ENCRYPTED_DIRECTORY));
+        return new SystemdCredsBackend(environment.apply(SystemdCredsBackend.CREDENTIALS_DIRECTORY_VARIABLE),
+                encryptedDirectory != null ? Path.of(encryptedDirectory)
+                        : SystemdCredsBackend.DEFAULT_ENCRYPTED_DIRECTORY);
     }
 
     private void unregister() {

@@ -42,11 +42,11 @@ import org.openhab.core.secrets.PlatformKeyException;
 public class SystemdCredsBackendTest {
 
     private static final String NAME = "org.openhab.secrets.openbao";
-    private static final String BY_TPM2_HMAC = "0c7cc07b117645919c4b0bea08bc20fe";
+    static final String BY_TPM2_HMAC = "0c7cc07b117645919c4b0bea08bc20fe";
     private static final String BY_TPM2_HMAC_WITH_PK = "faf7eb9341e3412ca1a436f95a29362f";
     private static final String BY_HOST_AND_TPM2_HMAC = "93a894094874449090caf2fc93cab553";
     private static final String BY_HOST_AND_TPM2_HMAC_WITH_PK = "af4950a849134eb1a73846304ff30c05";
-    private static final String BY_HOST = "5a1c6a86df9d4096b1d5a65e0862f19a";
+    static final String BY_HOST = "5a1c6a86df9d4096b1d5a65e0862f19a";
     private static final String BY_HOST_SCOPED = "55b9ed1d38594d43a8319d2ebb332ac6";
     private static final String BY_NULL = "058469daf6f54324800549da0f8ea2fb";
 
@@ -65,7 +65,7 @@ public class SystemdCredsBackendTest {
     /**
      * Builds an encrypted credential as systemd-creds writes it. Only the header matters to the backend.
      */
-    private static String encryptedCredential(String sealType) {
+    static String encryptedCredential(String sealType) {
         byte[] blob = new byte[256];
         System.arraycopy(HexFormat.of().parseHex(sealType), 0, blob, 0, 16);
         blob[16] = 32; // key_size

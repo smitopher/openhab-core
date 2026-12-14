@@ -65,16 +65,18 @@ public class Pkcs11BackendTest {
 
     private Pkcs11Backend backend(@Nullable String library, @Nullable String slotListIndex, @Nullable String keyAlias,
             @Nullable String pinFile) {
-        return new Pkcs11Backend(library, slotListIndex, keyAlias, pinFile, directory, (path, index, alias, pin) -> {
-            pins.add(new String(pin));
-            pinArrays.add(pin);
-            this.slotListIndex = index;
-            PlatformKeyException failure = openFailure;
-            if (failure != null) {
-                throw failure;
-            }
-            return token;
-        });
+        SystemdCredsBackend noCredentials = new SystemdCredsBackend(null, tempDir);
+        return new Pkcs11Backend(library, slotListIndex, keyAlias,
+                () -> Pkcs11Pin.read(pinFile, null, noCredentials, false), directory, (path, index, alias, pin) -> {
+                    pins.add(new String(pin));
+                    pinArrays.add(pin);
+                    this.slotListIndex = index;
+                    PlatformKeyException failure = openFailure;
+                    if (failure != null) {
+                        throw failure;
+                    }
+                    return token;
+                });
     }
 
     private Pkcs11Backend availableBackend() {
