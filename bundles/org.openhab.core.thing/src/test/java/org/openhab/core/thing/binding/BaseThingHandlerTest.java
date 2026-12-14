@@ -23,6 +23,7 @@ import java.util.List;
 import java.util.Map;
 
 import org.eclipse.jdt.annotation.NonNullByDefault;
+import org.eclipse.jdt.annotation.Nullable;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
@@ -684,5 +685,73 @@ class BaseThingHandlerTest {
 
         verify(callback).thingUpdated(newThing);
         assertEquals("${SECRET:token}", subject.getThing().getConfiguration().get("token"));
+    }
+
+    private static Thing withChannelConfiguration(TestThingHandler subject, Configuration configuration) {
+        Channel channel = subject.getThing().getChannel(CHANNEL_UID);
+        assertNotNull(channel);
+        return subject.editThing().withoutChannel(CHANNEL_UID)
+                .withChannel(ChannelBuilder.create(channel).withConfiguration(configuration).build()).build();
+    }
+
+    private static @Nullable Object storedChannelValue(TestThingHandler subject, String key) {
+        Channel channel = subject.getThing().getChannel(CHANNEL_UID);
+        assertNotNull(channel);
+        return channel.getConfiguration().get(key);
+    }
+
+    @Test
+    public void testUpdateThingKeepsChannelReferencesOfResolvedValues() {
+        TestThingHandler subject = handlerWithChannel(Map.of("key", "${SECRET:key}", "port", "${ENV:PORT}"));
+        when(callback.resolveConfiguration(any(Channel.class), any(Configuration.class)))
+                .thenReturn(new Configuration(Map.of("key", "resolved-key", "port", new BigDecimal(8080))));
+
+        Configuration configuration = subject.getChannelConfig(CHANNEL_UID);
+        configuration.put("port", 8080);
+        configuration.put("added", "value");
+        Thing newThing = withChannelConfiguration(subject, configuration);
+        subject.updateThing(newThing);
+
+        verify(callback).thingUpdated(newThing);
+        assertEquals("${SECRET:key}", storedChannelValue(subject, "key"));
+        assertEquals("${ENV:PORT}", storedChannelValue(subject, "port"));
+        assertEquals("value", storedChannelValue(subject, "added"));
+    }
+
+    @Test
+    public void testUpdateThingKeepsChannelReferenceWithoutCachedResolution() {
+        TestThingHandler subject = handlerWithChannel(Map.of("key", "${SECRET:key}"));
+        when(callback.resolveConfiguration(any(Channel.class), any(Configuration.class)))
+                .thenReturn(new Configuration(Map.of("key", "resolved-key")));
+
+        subject.updateThing(withChannelConfiguration(subject, new Configuration(Map.of("key", "resolved-key"))));
+
+        assertEquals("${SECRET:key}", storedChannelValue(subject, "key"));
+    }
+
+    @Test
+    public void testUpdateThingReplacesChannelReferenceWithOtherValue() {
+        TestThingHandler subject = handlerWithChannel(Map.of("key", "${SECRET:key}"));
+        when(callback.resolveConfiguration(any(Channel.class), any(Configuration.class)))
+                .thenReturn(new Configuration(Map.of("key", "resolved-key")));
+
+        subject.updateThing(withChannelConfiguration(subject, new Configuration(Map.of("key", "new-key"))));
+
+        assertEquals("new-key", storedChannelValue(subject, "key"));
+    }
+
+    @Test
+    public void testUpdateThingStoresNewChannelAsPassed() {
+        TestThingHandler subject = handlerWithChannel(Map.of("key", "value"));
+        ChannelUID newChannelUID = new ChannelUID(THING_UID, "new");
+        Thing newThing = subject.editThing().withChannel(ChannelBuilder.create(newChannelUID)
+                .withConfiguration(new Configuration(Map.of("key", "literal"))).build()).build();
+
+        subject.updateThing(newThing);
+
+        Channel stored = subject.getThing().getChannel(newChannelUID);
+        assertNotNull(stored);
+        assertEquals("literal", stored.getConfiguration().get("key"));
+        verify(callback, never()).resolveConfiguration(any(Channel.class), any(Configuration.class));
     }
 }

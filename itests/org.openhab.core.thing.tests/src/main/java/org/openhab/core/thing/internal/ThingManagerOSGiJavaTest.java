@@ -24,8 +24,10 @@ import java.net.URI;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
+import java.util.Objects;
 import java.util.Set;
 import java.util.concurrent.Semaphore;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.Function;
 
@@ -676,6 +678,65 @@ public class ThingManagerOSGiJavaTest extends JavaOSGiTest {
         assertNotNull(channel);
         assertEquals("${SECRET:port}", channel.getConfiguration().get("port"));
         managedThingProvider.remove(thing.getUID());
+    }
+
+    @Test
+    public void testHandlerSavesChannelConfigurationWithReferences() {
+        AtomicBoolean saved = new AtomicBoolean();
+        registerThingHandlerFactory(THING_TYPE_UID, thing -> new BaseThingHandler(thing) {
+            @Override
+            public void handleCommand(ChannelUID channelUID, Command command) {
+            }
+
+            @Override
+            public void initialize() {
+                if (!saved.getAndSet(true)) {
+                    Configuration configuration = getChannelConfig(CHANNEL_UID);
+                    configuration.put("host", "example.com");
+                    Channel channel = Objects.requireNonNull(getThing().getChannel(CHANNEL_UID));
+                    updateThing(editThing().withoutChannel(CHANNEL_UID)
+                            .withChannel(ChannelBuilder.create(channel).withConfiguration(configuration).build())
+                            .build());
+                }
+                updateStatus(ThingStatus.ONLINE);
+            }
+        });
+
+        registerService(new VariableResolver() {
+            @Override
+            public String getNamespace() {
+                return "SECRET";
+            }
+
+            @Override
+            public String resolve(String expression, VariableContext context) {
+                return "8080";
+            }
+        }, VariableResolver.class.getName());
+
+        ConfigDescriptionProvider mockConfigDescriptionProvider = mock(ConfigDescriptionProvider.class);
+        registerService(mockConfigDescriptionProvider, ConfigDescriptionProvider.class.getName());
+        when(mockConfigDescriptionProvider.getConfigDescription(eq(configDescriptionChannel), any()))
+                .thenReturn(ConfigDescriptionBuilder.create(configDescriptionChannel)
+                        .withParameter(ConfigDescriptionParameterBuilder.create("port", Type.INTEGER).build())
+                        .withParameter(ConfigDescriptionParameterBuilder.create("host", Type.TEXT).build()).build());
+
+        Thing thing = ThingBuilder.create(THING_TYPE_UID, THING_UID)
+                .withChannel(ChannelBuilder.create(CHANNEL_UID, CoreItemFactory.SWITCH).withType(CHANNEL_TYPE_UID)
+                        .withConfiguration(new Configuration(Map.of("port", "${SECRET:port}", "host", "example.org")))
+                        .build())
+                .build();
+        managedThingProvider.add(thing);
+
+        waitForAssert(() -> {
+            Thing stored = managedThingProvider.get(THING_UID);
+            assertNotNull(stored);
+            Channel channel = stored.getChannel(CHANNEL_UID);
+            assertNotNull(channel);
+            assertEquals("example.com", channel.getConfiguration().get("host"));
+            assertEquals("${SECRET:port}", channel.getConfiguration().get("port"));
+        });
+        managedThingProvider.remove(THING_UID);
     }
 
     @Test

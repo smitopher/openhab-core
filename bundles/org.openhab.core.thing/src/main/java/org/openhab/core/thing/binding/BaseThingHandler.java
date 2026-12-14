@@ -22,6 +22,7 @@ import java.util.Objects;
 import java.util.Optional;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ScheduledExecutorService;
+import java.util.function.Supplier;
 import java.util.regex.Matcher;
 
 import org.eclipse.jdt.annotation.NonNullByDefault;
@@ -388,6 +389,44 @@ public abstract class BaseThingHandler implements ThingHandler {
             current = new Configuration(thing.getConfiguration());
             resolved = this.resolvedConfig;
         }
+        return findReferencesToKeep(updated, current, resolved, () -> resolve(thing, current, callback, false),
+                "thing '" + thing.getUID() + "'");
+    }
+
+    /**
+     * Finds the keys of an updated channel configuration that hold the resolved value of a variable reference in the
+     * current channel configuration. This happens when a handler saves a channel configuration that it built from
+     * {@link #getChannelConfig(ChannelUID)}. See {@link #findReferencesToKeep(Configuration, ThingHandlerCallback)}.
+     *
+     * @return the references to keep, by key
+     */
+    private Map<String, Object> findReferencesToKeep(Channel updated, @Nullable ThingHandlerCallback callback) {
+        ChannelUID channelUID = updated.getUID();
+        Channel channel;
+        Configuration resolved;
+        synchronized (this) {
+            channel = this.thing.getChannel(channelUID);
+            resolved = resolvedChannelConfigs.get(channelUID);
+        }
+        if (channel == null) {
+            return Map.of();
+        }
+        Channel currentChannel = channel;
+        Configuration current = new Configuration(currentChannel.getConfiguration());
+        return findReferencesToKeep(updated.getConfiguration(), current, resolved,
+                () -> resolve(currentChannel, current, callback), "channel '" + channelUID + "'");
+    }
+
+    /**
+     * @param updated the configuration that the handler saves
+     * @param current a copy of the stored configuration
+     * @param resolved the cached resolved configuration, or <code>null</code> to resolve <code>current</code>
+     * @param resolver resolves <code>current</code>
+     * @param target the Thing or channel, for the log
+     * @return the references to keep, by key
+     */
+    private Map<String, Object> findReferencesToKeep(Configuration updated, Configuration current,
+            @Nullable Configuration resolved, Supplier<Configuration> resolver, String target) {
         Map<String, Object> candidates = new HashMap<>();
         for (String key : updated.keySet()) {
             Object reference = current.get(key);
@@ -401,7 +440,7 @@ public abstract class BaseThingHandler implements ThingHandler {
         }
         if (resolved == null) {
             try {
-                resolved = resolve(thing, current, callback, false);
+                resolved = resolver.get();
             } catch (IllegalArgumentException | ConfigValidationException e) {
                 // getConfig() fails or returns the references, so the handler cannot hold resolved values
                 return Map.of();
@@ -410,8 +449,8 @@ public abstract class BaseThingHandler implements ThingHandler {
         Configuration resolvedCurrent = resolved;
         candidates.keySet().removeIf(key -> !isSameValue(updated.get(key), resolvedCurrent.get(key)));
         if (!candidates.isEmpty()) {
-            logger.debug("Kept the variable references of keys {} in the configuration of thing '{}'",
-                    candidates.keySet(), thing.getUID());
+            logger.debug("Kept the variable references of keys {} in the configuration of {}", candidates.keySet(),
+                    target);
         }
         return candidates;
     }
@@ -856,7 +895,7 @@ public abstract class BaseThingHandler implements ThingHandler {
      * {@link ThingHandlerCallback#validateConfigurationParameters(Channel, Map)}.
      * <p>
      * If a configuration value is the resolved value of a variable reference in the current configuration, the
-     * reference is kept.
+     * reference is kept. This also applies to the configuration of each channel that the current thing has.
      *
      * @param thing thing, that was updated and should be persisted
      */
@@ -873,6 +912,9 @@ public abstract class BaseThingHandler implements ThingHandler {
             return;
         }
         findReferencesToKeep(thing.getConfiguration(), callback).forEach(thing.getConfiguration()::put);
+        for (Channel channel : thing.getChannels()) {
+            findReferencesToKeep(channel, callback).forEach(channel.getConfiguration()::put);
+        }
         @Nullable
         Configuration resolvedConfiguration;
         try {
