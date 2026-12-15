@@ -22,6 +22,7 @@ import java.util.Objects;
 import java.util.Optional;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ScheduledExecutorService;
+import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.Supplier;
 import java.util.regex.Matcher;
 
@@ -107,6 +108,11 @@ public abstract class BaseThingHandler implements ThingHandler {
     }
 
     private volatile @Nullable ResolvedConfig resolvedConfig;
+
+    /**
+     * The raw configuration for which {@link #getConfig()} last warned about a failed <code>${ENV:}</code> reference.
+     */
+    private final AtomicReference<@Nullable Configuration> warnedRawConfig = new AtomicReference<>();
 
     private final Map<ChannelUID, ResolvedConfig> resolvedChannelConfigs = new ConcurrentHashMap<>();
 
@@ -478,9 +484,26 @@ public abstract class BaseThingHandler implements ThingHandler {
         return candidates;
     }
 
+    /**
+     * Compares a value that the handler saves with a resolved value. Without framework resolution, a resolved value is
+     * text that was not normalized, such as <code>"8080"</code>, while the handler can save a number or a boolean.
+     */
     private static boolean isSameValue(@Nullable Object value, @Nullable Object other) {
         if (value instanceof BigDecimal number && other instanceof BigDecimal otherNumber) {
             return number.compareTo(otherNumber) == 0;
+        }
+        if (value instanceof String text && other != null && !(other instanceof String)) {
+            return isSameValue(other, text);
+        }
+        if (other instanceof String text && value != null && !(value instanceof String)) {
+            if (value instanceof BigDecimal number) {
+                try {
+                    return number.compareTo(new BigDecimal(text.trim())) == 0;
+                } catch (NumberFormatException e) {
+                    return false;
+                }
+            }
+            return value.toString().equals(text);
         }
         return Objects.equals(value, other);
     }
@@ -539,8 +562,17 @@ public abstract class BaseThingHandler implements ThingHandler {
      * returned by this method, because it contains the resolved values instead of the references.
      *
      * <p>
+     * The resolved configuration is cached until the configuration of the thing changes. A value that changes in a
+     * secret provider reaches the handler only when the thing is updated or initialized again.
+     *
+     * <p>
+     * If the framework does not resolve the configuration, for example because the handler has no callback, only
+     * <code>${ENV:}</code> references are resolved, and the values are neither normalized nor validated.
+     *
+     * <p>
      * If an <code>${ENV:}</code> reference cannot be resolved and the configuration has no other kind of reference, a
-     * warning is logged and the configuration is returned with the references unresolved.
+     * warning is logged once for this configuration, and the configuration is returned with the references
+     * unresolved.
      *
      * @return configuration of the thing
      * @throws IllegalArgumentException if a <code>${SECRET:}</code> or <code>${ENCRYPTED:}</code> reference cannot be
@@ -570,8 +602,14 @@ public abstract class BaseThingHandler implements ThingHandler {
             if (!canUseRawConfiguration(e, raw)) {
                 throw e;
             }
-            logger.warn("Failed to resolve variables for configuration (keys {}) of thing '{}': {}", raw.keySet(),
-                    thing.getUID(), e.getMessage());
+            if (raw.equals(warnedRawConfig.getAndSet(raw))) {
+                // a handler can read its configuration often, so the warning is logged once per configuration
+                logger.debug("Failed to resolve variables for configuration (keys {}) of thing '{}': {}", raw.keySet(),
+                        thing.getUID(), e.getMessage());
+            } else {
+                logger.warn("Failed to resolve variables for configuration (keys {}) of thing '{}': {}", raw.keySet(),
+                        thing.getUID(), e.getMessage());
+            }
             return raw;
         }
         synchronized (this) {

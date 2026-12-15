@@ -51,6 +51,7 @@ import org.openhab.core.types.Command;
 import org.osgi.framework.Bundle;
 import org.slf4j.LoggerFactory;
 
+import ch.qos.logback.classic.Level;
 import ch.qos.logback.classic.Logger;
 import ch.qos.logback.classic.spi.ILoggingEvent;
 import ch.qos.logback.core.read.ListAppender;
@@ -446,6 +447,25 @@ class BaseThingHandlerTest {
     }
 
     @Test
+    public void testGetConfigWarnsOncePerConfigurationWhenEnvFails() {
+        TestThingHandler subject = handlerWith(Map.of("p1", "${ENV:MISSING}"));
+        when(callback.resolveConfiguration(any(Thing.class), any(Configuration.class)))
+                .thenThrow(unavailable("ENV", "MISSING"));
+
+        subject.getConfig();
+        subject.getConfig();
+        assertEquals(1, warnings());
+
+        subject.thing = subject.editThing().withConfiguration(new Configuration(Map.of("p1", "${ENV:OTHER}"))).build();
+        subject.getConfig();
+        assertEquals(2, warnings());
+    }
+
+    private long warnings() {
+        return logAppender.list.stream().filter(event -> event.getLevel() == Level.WARN).count();
+    }
+
+    @Test
     public void testGetConfigThrowsWhenEnvFailsNextToSecret() {
         TestThingHandler subject = handlerWith(Map.of("p1", "${ENV:MISSING}", "token", "${SECRET:token}"));
         when(callback.resolveConfiguration(any(Thing.class), any(Configuration.class)))
@@ -685,6 +705,18 @@ class BaseThingHandlerTest {
         subject.updateConfiguration(new Configuration(Map.of("url", "https://example.org/api")));
 
         assertEquals("https://${ENV:HOST}/api", subject.getThing().getConfiguration().get("url"));
+    }
+
+    @Test
+    public void testUpdateConfigurationKeepsReferenceOfUnnormalizedValue() {
+        // the callback mock does not resolve, so only ${ENV:} is resolved, to text
+        ConfigUtilAccessor.setEnv(Map.of("PORT", "8080", "TLS", "true"));
+        TestThingHandler subject = handlerWith(Map.of("port", "${ENV:PORT}", "tls", "${ENV:TLS}"));
+
+        subject.updateConfiguration(new Configuration(Map.of("port", 8080, "tls", true)));
+
+        assertEquals("${ENV:PORT}", subject.getThing().getConfiguration().get("port"));
+        assertEquals("${ENV:TLS}", subject.getThing().getConfiguration().get("tls"));
     }
 
     @Test
