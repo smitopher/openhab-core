@@ -91,7 +91,20 @@ public abstract class BaseThingHandler implements ThingHandler {
 
     private volatile @Nullable Configuration resolvedConfig;
 
-    private final Map<ChannelUID, Configuration> resolvedChannelConfigs = new ConcurrentHashMap<>();
+    /**
+     * A resolved channel configuration with the raw configuration it was resolved from. Subclasses can assign
+     * {@link #thing} directly, which does not clear the cache, so an entry is used only while its raw configuration
+     * matches the channel.
+     */
+    private record ResolvedChannelConfig(Configuration raw, Configuration resolved) {
+
+        @Nullable
+        Configuration resolvedIfCurrent(@Nullable Channel channel) {
+            return channel != null && raw.equals(channel.getConfiguration()) ? resolved : null;
+        }
+    }
+
+    private final Map<ChannelUID, ResolvedChannelConfig> resolvedChannelConfigs = new ConcurrentHashMap<>();
 
     private @Nullable ThingHandlerCallback callback;
 
@@ -403,10 +416,13 @@ public abstract class BaseThingHandler implements ThingHandler {
     private Map<String, Object> findReferencesToKeep(Channel updated, @Nullable ThingHandlerCallback callback) {
         ChannelUID channelUID = updated.getUID();
         Channel channel;
-        Configuration resolved;
+        Configuration resolved = null;
         synchronized (this) {
             channel = this.thing.getChannel(channelUID);
-            resolved = resolvedChannelConfigs.get(channelUID);
+            ResolvedChannelConfig cached = resolvedChannelConfigs.get(channelUID);
+            if (cached != null) {
+                resolved = cached.resolvedIfCurrent(channel);
+            }
         }
         if (channel == null) {
             return Map.of();
@@ -588,10 +604,6 @@ public abstract class BaseThingHandler implements ThingHandler {
      * @throws ConfigValidationException if a resolved value does not match the configuration description
      */
     protected Configuration getChannelConfig(ChannelUID channelUID) {
-        Configuration resolvedChannelConfig = resolvedChannelConfigs.get(channelUID);
-        if (resolvedChannelConfig != null) {
-            return new Configuration(resolvedChannelConfig);
-        }
         Thing thing;
         ThingHandlerCallback callback;
         synchronized (this) {
@@ -602,6 +614,11 @@ public abstract class BaseThingHandler implements ThingHandler {
         if (channel == null) {
             throw new IllegalArgumentException(
                     "Thing '" + thing.getUID() + "' has no channel '" + channelUID.getId() + "'");
+        }
+        ResolvedChannelConfig cached = resolvedChannelConfigs.get(channelUID);
+        Configuration resolvedChannelConfig = cached == null ? null : cached.resolvedIfCurrent(channel);
+        if (resolvedChannelConfig != null) {
+            return new Configuration(resolvedChannelConfig);
         }
         Configuration raw = new Configuration(channel.getConfiguration());
         // resolution can take time, so no lock is held during it
@@ -618,7 +635,7 @@ public abstract class BaseThingHandler implements ThingHandler {
         synchronized (this) {
             Channel current = this.thing.getChannel(channelUID);
             if (current != null && raw.equals(current.getConfiguration())) {
-                resolvedChannelConfigs.putIfAbsent(channelUID, resolvedChannelConfig);
+                resolvedChannelConfigs.put(channelUID, new ResolvedChannelConfig(raw, resolvedChannelConfig));
             }
         }
         return new Configuration(resolvedChannelConfig);

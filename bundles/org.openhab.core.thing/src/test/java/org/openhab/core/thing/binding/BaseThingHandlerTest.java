@@ -612,6 +612,36 @@ class BaseThingHandlerTest {
     }
 
     @Test
+    public void testGetChannelConfigIsResolvedAgainAfterDirectThingAssignment() {
+        TestThingHandler subject = handlerWithChannel(Map.of("key", "${SECRET:key}"));
+        when(callback.resolveConfiguration(any(Channel.class), any(Configuration.class)))
+                .thenReturn(new Configuration(Map.of("key", "first")));
+        assertEquals("first", subject.getChannelConfig(CHANNEL_UID).get("key"));
+
+        // some add-ons assign the field in thingUpdated() instead of calling setThing()
+        subject.thing = withChannelConfiguration(subject, new Configuration(Map.of("key", "${SECRET:other}")));
+        when(callback.resolveConfiguration(any(Channel.class), any(Configuration.class)))
+                .thenReturn(new Configuration(Map.of("key", "second")));
+
+        assertEquals("second", subject.getChannelConfig(CHANNEL_UID).get("key"));
+    }
+
+    @Test
+    public void testGetChannelConfigIsResolvedAgainAfterUpdateThing() {
+        TestThingHandler subject = handlerWithChannel(Map.of("key", "${SECRET:key}"));
+        when(callback.resolveConfiguration(any(Channel.class), any(Configuration.class)))
+                .thenReturn(new Configuration(Map.of("key", "first")));
+        assertEquals("first", subject.getChannelConfig(CHANNEL_UID).get("key"));
+
+        subject.updateThing(withChannelConfiguration(subject, new Configuration(Map.of("key", "${SECRET:other}"))));
+        when(callback.resolveConfiguration(any(Channel.class), any(Configuration.class)))
+                .thenReturn(new Configuration(Map.of("key", "second")));
+
+        assertEquals("${SECRET:other}", storedChannelValue(subject, "key"));
+        assertEquals("second", subject.getChannelConfig(CHANNEL_UID).get("key"));
+    }
+
+    @Test
     public void testUpdateConfigurationKeepsReferencesOfResolvedValues() {
         TestThingHandler subject = handlerWith(
                 Map.of("token", "${SECRET:token}", "port", "${ENV:PORT}", "host", "example.org"));
