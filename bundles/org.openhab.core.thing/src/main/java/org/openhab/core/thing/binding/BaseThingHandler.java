@@ -84,7 +84,24 @@ public abstract class BaseThingHandler implements ThingHandler {
 
     protected Thing thing;
 
-    private volatile @Nullable Configuration resolvedConfig;
+    /**
+     * A resolved configuration with the raw configuration it was resolved from. Subclasses can assign {@link #thing}
+     * directly, which does not replace the cached entry, so an entry is used only while its raw configuration matches
+     * the configuration of the thing.
+     */
+    private record ResolvedConfig(Configuration raw, Configuration resolved) {
+
+        static @Nullable ResolvedConfig of(Configuration raw, @Nullable Configuration resolved) {
+            return resolved == null ? null : new ResolvedConfig(new Configuration(raw), resolved);
+        }
+
+        @Nullable
+        Configuration resolvedIfCurrent(Configuration current) {
+            return raw.equals(current) ? resolved : null;
+        }
+    }
+
+    private volatile @Nullable ResolvedConfig resolvedConfig;
 
     private @Nullable ThingHandlerCallback callback;
 
@@ -198,7 +215,7 @@ public abstract class BaseThingHandler implements ThingHandler {
         }
         synchronized (this) {
             this.thing = thing;
-            this.resolvedConfig = resolvedConfiguration;
+            this.resolvedConfig = ResolvedConfig.of(thing.getConfiguration(), resolvedConfiguration);
         }
     }
 
@@ -408,18 +425,20 @@ public abstract class BaseThingHandler implements ThingHandler {
      * @throws ConfigValidationException if a resolved value does not match the configuration description
      */
     protected Configuration getConfig() {
-        Configuration resolvedConfig = this.resolvedConfig;
-        if (resolvedConfig != null) {
-            return new Configuration(resolvedConfig);
-        }
         Thing thing;
         ThingHandlerCallback callback;
+        ResolvedConfig cached;
         synchronized (this) {
             thing = this.thing;
             callback = this.callback;
+            cached = this.resolvedConfig;
         }
         // a copy, because updateConfiguration() changes the configuration of the Thing in place
         Configuration raw = new Configuration(thing.getConfiguration());
+        Configuration resolvedConfig = cached == null ? null : cached.resolvedIfCurrent(raw);
+        if (resolvedConfig != null) {
+            return new Configuration(resolvedConfig);
+        }
         // resolution can take time, so no lock is held during it
         try {
             resolvedConfig = resolve(thing, raw, callback, false);
@@ -432,8 +451,8 @@ public abstract class BaseThingHandler implements ThingHandler {
             return raw;
         }
         synchronized (this) {
-            if (this.resolvedConfig == null && raw.equals(this.thing.getConfiguration())) {
-                this.resolvedConfig = resolvedConfig;
+            if (raw.equals(this.thing.getConfiguration())) {
+                this.resolvedConfig = new ResolvedConfig(raw, resolvedConfig);
             }
         }
         return new Configuration(resolvedConfig);
@@ -762,7 +781,7 @@ public abstract class BaseThingHandler implements ThingHandler {
             }
         }
         synchronized (this) {
-            this.resolvedConfig = resolvedConfiguration;
+            this.resolvedConfig = ResolvedConfig.of(thing.getConfiguration(), resolvedConfiguration);
             this.thing = thing;
             callback.thingUpdated(thing);
         }
@@ -790,7 +809,7 @@ public abstract class BaseThingHandler implements ThingHandler {
     protected void updateConfiguration(Configuration configuration) {
         Map<String, Object> old = getRawConfig().getProperties();
         // not getConfig(), which fails while a reference of the old configuration cannot be resolved
-        Configuration oldResolved = this.resolvedConfig;
+        ResolvedConfig oldResolved = this.resolvedConfig;
         ThingHandlerCallback callback = this.callback;
         if (callback == null) {
             logger.warn("Handler {} tried updating its configuration although the handler was already disposed.",
@@ -821,7 +840,7 @@ public abstract class BaseThingHandler implements ThingHandler {
         }
         try {
             synchronized (this) {
-                this.resolvedConfig = resolvedConfiguration;
+                this.resolvedConfig = ResolvedConfig.of(configuration, resolvedConfiguration);
                 this.thing.getConfiguration().setProperties(configuration.getProperties());
                 callback.thingUpdated(thing);
             }
