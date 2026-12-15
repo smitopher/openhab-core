@@ -387,6 +387,22 @@ class BaseThingHandlerTest {
     }
 
     @Test
+    public void testGetConfigIsResolvedAgainAfterDirectThingAssignment() {
+        TestThingHandler subject = handlerWith(Map.of("token", "${SECRET:token}"));
+        when(callback.resolveConfiguration(any(Thing.class), any(Configuration.class)))
+                .thenReturn(new Configuration(Map.of("token", "first")));
+        assertEquals("first", subject.getConfig().get("token"));
+
+        // some add-ons assign the field in thingUpdated() instead of calling setThing()
+        subject.thing = subject.editThing().withConfiguration(new Configuration(Map.of("token", "${SECRET:other}")))
+                .build();
+        when(callback.resolveConfiguration(any(Thing.class), any(Configuration.class)))
+                .thenReturn(new Configuration(Map.of("token", "second")));
+
+        assertEquals("second", subject.getConfig().get("token"));
+    }
+
+    @Test
     public void testGetConfigWithoutReferencesDoesNotCallCallback() {
         TestThingHandler subject = handlerWith(Map.of("host", "example.org"));
 
