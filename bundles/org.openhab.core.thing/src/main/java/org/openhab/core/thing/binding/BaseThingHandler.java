@@ -89,22 +89,26 @@ public abstract class BaseThingHandler implements ThingHandler {
 
     protected Thing thing;
 
-    private volatile @Nullable Configuration resolvedConfig;
-
     /**
-     * A resolved channel configuration with the raw configuration it was resolved from. Subclasses can assign
-     * {@link #thing} directly, which does not clear the cache, so an entry is used only while its raw configuration
-     * matches the channel.
+     * A resolved configuration with the raw configuration it was resolved from. Subclasses can assign {@link #thing}
+     * directly, which does not replace the cached entries, so an entry is used only while its raw configuration matches
+     * the configuration of the thing or channel.
      */
-    private record ResolvedChannelConfig(Configuration raw, Configuration resolved) {
+    private record ResolvedConfig(Configuration raw, Configuration resolved) {
+
+        static @Nullable ResolvedConfig of(Configuration raw, @Nullable Configuration resolved) {
+            return resolved == null ? null : new ResolvedConfig(new Configuration(raw), resolved);
+        }
 
         @Nullable
-        Configuration resolvedIfCurrent(@Nullable Channel channel) {
-            return channel != null && raw.equals(channel.getConfiguration()) ? resolved : null;
+        Configuration resolvedIfCurrent(Configuration current) {
+            return raw.equals(current) ? resolved : null;
         }
     }
 
-    private final Map<ChannelUID, ResolvedChannelConfig> resolvedChannelConfigs = new ConcurrentHashMap<>();
+    private volatile @Nullable ResolvedConfig resolvedConfig;
+
+    private final Map<ChannelUID, ResolvedConfig> resolvedChannelConfigs = new ConcurrentHashMap<>();
 
     private @Nullable ThingHandlerCallback callback;
 
@@ -218,7 +222,7 @@ public abstract class BaseThingHandler implements ThingHandler {
         }
         synchronized (this) {
             this.thing = thing;
-            this.resolvedConfig = resolvedConfiguration;
+            this.resolvedConfig = ResolvedConfig.of(thing.getConfiguration(), resolvedConfiguration);
             resolvedChannelConfigs.clear();
         }
     }
@@ -396,11 +400,14 @@ public abstract class BaseThingHandler implements ThingHandler {
     private Map<String, Object> findReferencesToKeep(Configuration updated, @Nullable ThingHandlerCallback callback) {
         Thing thing;
         Configuration current;
-        Configuration resolved;
+        Configuration resolved = null;
         synchronized (this) {
             thing = this.thing;
             current = new Configuration(thing.getConfiguration());
-            resolved = this.resolvedConfig;
+            ResolvedConfig cached = this.resolvedConfig;
+            if (cached != null) {
+                resolved = cached.resolvedIfCurrent(current);
+            }
         }
         return findReferencesToKeep(updated, current, resolved, () -> resolve(thing, current, callback, false),
                 "thing '" + thing.getUID() + "'");
@@ -419,9 +426,9 @@ public abstract class BaseThingHandler implements ThingHandler {
         Configuration resolved = null;
         synchronized (this) {
             channel = this.thing.getChannel(channelUID);
-            ResolvedChannelConfig cached = resolvedChannelConfigs.get(channelUID);
-            if (cached != null) {
-                resolved = cached.resolvedIfCurrent(channel);
+            ResolvedConfig cached = resolvedChannelConfigs.get(channelUID);
+            if (cached != null && channel != null) {
+                resolved = cached.resolvedIfCurrent(channel.getConfiguration());
             }
         }
         if (channel == null) {
@@ -542,18 +549,20 @@ public abstract class BaseThingHandler implements ThingHandler {
      * @throws ConfigValidationException if a resolved value does not match the configuration description
      */
     protected Configuration getConfig() {
-        Configuration resolvedConfig = this.resolvedConfig;
-        if (resolvedConfig != null) {
-            return new Configuration(resolvedConfig);
-        }
         Thing thing;
         ThingHandlerCallback callback;
+        ResolvedConfig cached;
         synchronized (this) {
             thing = this.thing;
             callback = this.callback;
+            cached = this.resolvedConfig;
         }
         // a copy, because updateConfiguration() changes the configuration of the Thing in place
         Configuration raw = new Configuration(thing.getConfiguration());
+        Configuration resolvedConfig = cached == null ? null : cached.resolvedIfCurrent(raw);
+        if (resolvedConfig != null) {
+            return new Configuration(resolvedConfig);
+        }
         // resolution can take time, so no lock is held during it
         try {
             resolvedConfig = resolve(thing, raw, callback, false);
@@ -566,8 +575,8 @@ public abstract class BaseThingHandler implements ThingHandler {
             return raw;
         }
         synchronized (this) {
-            if (this.resolvedConfig == null && raw.equals(this.thing.getConfiguration())) {
-                this.resolvedConfig = resolvedConfig;
+            if (raw.equals(this.thing.getConfiguration())) {
+                this.resolvedConfig = new ResolvedConfig(raw, resolvedConfig);
             }
         }
         return new Configuration(resolvedConfig);
@@ -615,8 +624,9 @@ public abstract class BaseThingHandler implements ThingHandler {
             throw new IllegalArgumentException(
                     "Thing '" + thing.getUID() + "' has no channel '" + channelUID.getId() + "'");
         }
-        ResolvedChannelConfig cached = resolvedChannelConfigs.get(channelUID);
-        Configuration resolvedChannelConfig = cached == null ? null : cached.resolvedIfCurrent(channel);
+        ResolvedConfig cached = resolvedChannelConfigs.get(channelUID);
+        Configuration resolvedChannelConfig = cached == null ? null
+                : cached.resolvedIfCurrent(channel.getConfiguration());
         if (resolvedChannelConfig != null) {
             return new Configuration(resolvedChannelConfig);
         }
@@ -635,7 +645,7 @@ public abstract class BaseThingHandler implements ThingHandler {
         synchronized (this) {
             Channel current = this.thing.getChannel(channelUID);
             if (current != null && raw.equals(current.getConfiguration())) {
-                resolvedChannelConfigs.put(channelUID, new ResolvedChannelConfig(raw, resolvedChannelConfig));
+                resolvedChannelConfigs.put(channelUID, new ResolvedConfig(raw, resolvedChannelConfig));
             }
         }
         return new Configuration(resolvedChannelConfig);
@@ -974,7 +984,7 @@ public abstract class BaseThingHandler implements ThingHandler {
             }
         }
         synchronized (this) {
-            this.resolvedConfig = resolvedConfiguration;
+            this.resolvedConfig = ResolvedConfig.of(thing.getConfiguration(), resolvedConfiguration);
             this.thing = thing;
             resolvedChannelConfigs.clear();
             callback.thingUpdated(thing);
@@ -1006,7 +1016,7 @@ public abstract class BaseThingHandler implements ThingHandler {
     protected void updateConfiguration(Configuration configuration) {
         Map<String, Object> old = getRawConfig().getProperties();
         // not getConfig(), which fails while a reference of the old configuration cannot be resolved
-        Configuration oldResolved = this.resolvedConfig;
+        ResolvedConfig oldResolved = this.resolvedConfig;
         ThingHandlerCallback callback = this.callback;
         if (callback == null) {
             logger.warn("Handler {} tried updating its configuration although the handler was already disposed.",
@@ -1043,7 +1053,7 @@ public abstract class BaseThingHandler implements ThingHandler {
         }
         try {
             synchronized (this) {
-                this.resolvedConfig = resolvedConfiguration;
+                this.resolvedConfig = ResolvedConfig.of(updated, resolvedConfiguration);
                 this.thing.getConfiguration().setProperties(updated.getProperties());
                 callback.thingUpdated(thing);
             }
