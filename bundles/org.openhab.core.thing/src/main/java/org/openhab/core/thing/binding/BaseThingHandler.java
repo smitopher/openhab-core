@@ -21,6 +21,7 @@ import java.util.Map.Entry;
 import java.util.Objects;
 import java.util.Optional;
 import java.util.concurrent.ScheduledExecutorService;
+import java.util.concurrent.atomic.AtomicReference;
 import java.util.regex.Matcher;
 
 import org.eclipse.jdt.annotation.NonNullByDefault;
@@ -104,6 +105,11 @@ public abstract class BaseThingHandler implements ThingHandler {
     }
 
     private volatile @Nullable ResolvedConfig resolvedConfig;
+
+    /**
+     * The raw configuration for which {@link #getConfig()} last warned about a failed <code>${ENV:}</code> reference.
+     */
+    private final AtomicReference<@Nullable Configuration> warnedRawConfig = new AtomicReference<>();
 
     private @Nullable ThingHandlerCallback callback;
 
@@ -473,8 +479,17 @@ public abstract class BaseThingHandler implements ThingHandler {
      * returned by this method, because it contains the resolved values instead of the references.
      *
      * <p>
+     * The resolved configuration is cached until the configuration of the thing changes. A value that changes in a
+     * secret provider reaches the handler only when the thing is updated or initialized again.
+     *
+     * <p>
+     * If the framework does not resolve the configuration, for example because the handler has no callback, only
+     * <code>${ENV:}</code> references are resolved, and the values are neither normalized nor validated.
+     *
+     * <p>
      * If an <code>${ENV:}</code> reference cannot be resolved and the configuration has no other kind of reference, a
-     * warning is logged and the configuration is returned with the references unresolved.
+     * warning is logged once for this configuration, and the configuration is returned with the references
+     * unresolved.
      *
      * @return configuration of the thing
      * @throws IllegalArgumentException if a <code>${SECRET:}</code> or <code>${ENCRYPTED:}</code> reference cannot be
@@ -504,8 +519,14 @@ public abstract class BaseThingHandler implements ThingHandler {
             if (!canUseRawConfiguration(e, raw)) {
                 throw e;
             }
-            logger.warn("Failed to resolve variables for configuration (keys {}) of thing '{}': {}", raw.keySet(),
-                    thing.getUID(), e.getMessage());
+            if (raw.equals(warnedRawConfig.getAndSet(raw))) {
+                // a handler can read its configuration often, so the warning is logged once per configuration
+                logger.debug("Failed to resolve variables for configuration (keys {}) of thing '{}': {}", raw.keySet(),
+                        thing.getUID(), e.getMessage());
+            } else {
+                logger.warn("Failed to resolve variables for configuration (keys {}) of thing '{}': {}", raw.keySet(),
+                        thing.getUID(), e.getMessage());
+            }
             return raw;
         }
         synchronized (this) {

@@ -50,6 +50,7 @@ import org.openhab.core.types.Command;
 import org.osgi.framework.Bundle;
 import org.slf4j.LoggerFactory;
 
+import ch.qos.logback.classic.Level;
 import ch.qos.logback.classic.Logger;
 import ch.qos.logback.classic.spi.ILoggingEvent;
 import ch.qos.logback.core.read.ListAppender;
@@ -441,6 +442,25 @@ class BaseThingHandlerTest {
 
         assertEquals("${ENV:MISSING}", subject.getConfig().get("p1"));
         assertLoggedKeysWithoutValues();
+    }
+
+    @Test
+    public void testGetConfigWarnsOncePerConfigurationWhenEnvFails() {
+        TestThingHandler subject = handlerWith(Map.of("p1", "${ENV:MISSING}"));
+        when(callback.resolveConfiguration(any(Thing.class), any(Configuration.class)))
+                .thenThrow(unavailable("ENV", "MISSING"));
+
+        subject.getConfig();
+        subject.getConfig();
+        assertEquals(1, warnings());
+
+        subject.thing = subject.editThing().withConfiguration(new Configuration(Map.of("p1", "${ENV:OTHER}"))).build();
+        subject.getConfig();
+        assertEquals(2, warnings());
+    }
+
+    private long warnings() {
+        return logAppender.list.stream().filter(event -> event.getLevel() == Level.WARN).count();
     }
 
     @Test
