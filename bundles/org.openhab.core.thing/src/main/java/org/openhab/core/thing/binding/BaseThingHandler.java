@@ -418,9 +418,26 @@ public abstract class BaseThingHandler implements ThingHandler {
         return candidates;
     }
 
+    /**
+     * Compares a value that the handler saves with a resolved value. Without framework resolution, a resolved value is
+     * text that was not normalized, such as <code>"8080"</code>, while the handler can save a number or a boolean.
+     */
     private static boolean isSameValue(@Nullable Object value, @Nullable Object other) {
         if (value instanceof BigDecimal number && other instanceof BigDecimal otherNumber) {
             return number.compareTo(otherNumber) == 0;
+        }
+        if (value instanceof String text && other != null && !(other instanceof String)) {
+            return isSameValue(other, text);
+        }
+        if (other instanceof String text && value != null && !(value instanceof String)) {
+            if (value instanceof BigDecimal number) {
+                try {
+                    return number.compareTo(new BigDecimal(text.trim())) == 0;
+                } catch (NumberFormatException e) {
+                    return false;
+                }
+            }
+            return value.toString().equals(text);
         }
         return Objects.equals(value, other);
     }

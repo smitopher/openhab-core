@@ -591,6 +591,18 @@ class BaseThingHandlerTest {
     }
 
     @Test
+    public void testUpdateConfigurationKeepsReferenceOfUnnormalizedValue() {
+        // the callback mock does not resolve, so only ${ENV:} is resolved, to text
+        ConfigUtilAccessor.setEnv(Map.of("PORT", "8080", "TLS", "true"));
+        TestThingHandler subject = handlerWith(Map.of("port", "${ENV:PORT}", "tls", "${ENV:TLS}"));
+
+        subject.updateConfiguration(new Configuration(Map.of("port", 8080, "tls", true)));
+
+        assertEquals("${ENV:PORT}", subject.getThing().getConfiguration().get("port"));
+        assertEquals("${ENV:TLS}", subject.getThing().getConfiguration().get("tls"));
+    }
+
+    @Test
     public void testUpdateConfigurationReplacesReferenceWithOtherValue() {
         TestThingHandler subject = handlerWith(Map.of("token", "${SECRET:token}"));
         when(callback.resolveConfiguration(any(Thing.class), any(Configuration.class)))
