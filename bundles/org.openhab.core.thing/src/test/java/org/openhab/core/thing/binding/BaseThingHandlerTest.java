@@ -632,6 +632,21 @@ class BaseThingHandlerTest {
     }
 
     @Test
+    public void testGetChannelConfigWarnsOncePerConfigurationWhenEnvFails() {
+        TestThingHandler subject = handlerWithChannel(Map.of("key", "${ENV:MISSING}"));
+        when(callback.resolveConfiguration(any(Channel.class), any(Configuration.class)))
+                .thenThrow(unavailable("ENV", "MISSING"));
+
+        subject.getChannelConfig(CHANNEL_UID);
+        subject.getChannelConfig(CHANNEL_UID);
+        assertEquals(1, warnings());
+
+        subject.thing = withChannelConfiguration(subject, new Configuration(Map.of("key", "${ENV:OTHER}")));
+        subject.getChannelConfig(CHANNEL_UID);
+        assertEquals(2, warnings());
+    }
+
+    @Test
     public void testGetChannelConfigIsResolvedAgainAfterThingChange() {
         TestThingHandler subject = handlerWithChannel(Map.of("key", "${SECRET:key}"));
         when(callback.resolveConfiguration(any(Channel.class), any(Configuration.class)))

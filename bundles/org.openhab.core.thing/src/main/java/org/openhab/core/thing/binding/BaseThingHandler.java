@@ -116,6 +116,12 @@ public abstract class BaseThingHandler implements ThingHandler {
 
     private final Map<ChannelUID, ResolvedConfig> resolvedChannelConfigs = new ConcurrentHashMap<>();
 
+    /**
+     * The raw configurations for which {@link #getChannelConfig(ChannelUID)} last warned about a failed
+     * <code>${ENV:}</code> reference, by channel.
+     */
+    private final Map<ChannelUID, Configuration> warnedRawChannelConfigs = new ConcurrentHashMap<>();
+
     private @Nullable ThingHandlerCallback callback;
 
     /**
@@ -640,8 +646,17 @@ public abstract class BaseThingHandler implements ThingHandler {
      * Do not persist the returned configuration, because it contains the resolved values instead of the references.
      *
      * <p>
+     * The resolved configuration is cached until the configuration of the channel changes. A value that changes in a
+     * secret provider reaches the handler only when the thing is updated or initialized again.
+     *
+     * <p>
+     * If the framework does not resolve the configuration, for example because the handler has no callback, only
+     * <code>${ENV:}</code> references are resolved, and the values are neither normalized nor validated.
+     *
+     * <p>
      * If an <code>${ENV:}</code> reference cannot be resolved and the configuration has no other kind of reference, a
-     * warning is logged and the configuration is returned with the references unresolved.
+     * warning is logged once for this configuration, and the configuration is returned with the references
+     * unresolved.
      *
      * @param channelUID the UID of a channel of the thing
      * @return configuration of the channel
@@ -676,8 +691,14 @@ public abstract class BaseThingHandler implements ThingHandler {
             if (!canUseRawConfiguration(e, raw)) {
                 throw e;
             }
-            logger.warn("Failed to resolve variables for configuration (keys {}) of channel '{}': {}", raw.keySet(),
-                    channelUID, e.getMessage());
+            if (raw.equals(warnedRawChannelConfigs.put(channelUID, raw))) {
+                // a handler can read its configuration often, so the warning is logged once per configuration
+                logger.debug("Failed to resolve variables for configuration (keys {}) of channel '{}': {}",
+                        raw.keySet(), channelUID, e.getMessage());
+            } else {
+                logger.warn("Failed to resolve variables for configuration (keys {}) of channel '{}': {}", raw.keySet(),
+                        channelUID, e.getMessage());
+            }
             return raw;
         }
         synchronized (this) {
