@@ -50,6 +50,7 @@
 			<xs:enumeration value="binding"/>
 			<xs:enumeration value="misc"/>
 			<xs:enumeration value="persistence"/>
+			<xs:enumeration value="secrets"/>
 			<xs:enumeration value="transformation"/>
 			<xs:enumeration value="ui"/>
 			<xs:enumeration value="voice"/>

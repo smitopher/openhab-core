@@ -29,12 +29,13 @@ public class AddonType {
     public static final AddonType BINDING = new AddonType("binding", "Bindings");
     public static final AddonType MISC = new AddonType("misc", "Misc");
     public static final AddonType PERSISTENCE = new AddonType("persistence", "Persistence");
+    public static final AddonType SECRETS = new AddonType("secrets", "Secrets");
     public static final AddonType TRANSFORMATION = new AddonType("transformation", "Transformations");
     public static final AddonType UI = new AddonType("ui", "User Interfaces");
     public static final AddonType VOICE = new AddonType("voice", "Voice");
 
-    public static final List<AddonType> DEFAULT_TYPES = List.of(AUTOMATION, BINDING, MISC, PERSISTENCE, TRANSFORMATION,
-            UI, VOICE);
+    public static final List<AddonType> DEFAULT_TYPES = List.of(AUTOMATION, BINDING, MISC, PERSISTENCE, SECRETS,
+            TRANSFORMATION, UI, VOICE);
 
     private final String id;
     private final String label;
