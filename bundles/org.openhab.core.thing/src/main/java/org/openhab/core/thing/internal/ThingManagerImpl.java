@@ -14,6 +14,8 @@ package org.openhab.core.thing.internal;
 
 import java.net.URI;
 import java.text.MessageFormat;
+import java.time.Duration;
+import java.util.Collection;
 import java.util.HashSet;
 import java.util.Iterator;
 import java.util.List;
@@ -28,6 +30,9 @@ import java.util.concurrent.ScheduledFuture;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.locks.Lock;
 import java.util.concurrent.locks.ReentrantLock;
+import java.util.function.Consumer;
+import java.util.regex.Matcher;
+import java.util.stream.Collectors;
 
 import org.eclipse.jdt.annotation.NonNullByDefault;
 import org.eclipse.jdt.annotation.Nullable;
@@ -36,12 +41,17 @@ import org.openhab.core.common.ThreadPoolManager;
 import org.openhab.core.common.registry.ManagedProvider;
 import org.openhab.core.common.registry.Provider;
 import org.openhab.core.config.core.ConfigDescription;
+import org.openhab.core.config.core.ConfigDescriptionParameter;
 import org.openhab.core.config.core.ConfigDescriptionRegistry;
 import org.openhab.core.config.core.ConfigUtil;
 import org.openhab.core.config.core.Configuration;
 import org.openhab.core.config.core.validation.ConfigDescriptionValidator;
 import org.openhab.core.config.core.validation.ConfigValidationException;
 import org.openhab.core.config.core.validation.ConfigValidationMessage;
+import org.openhab.core.config.core.variable.ConfigurationResolver;
+import org.openhab.core.config.core.variable.VariableReferences;
+import org.openhab.core.config.core.variable.VariableResolutionException;
+import org.openhab.core.config.core.variable.VariableResolutionException.Reason;
 import org.openhab.core.events.EventPublisher;
 import org.openhab.core.i18n.TranslationProvider;
 import org.openhab.core.service.ReadyMarker;
@@ -118,6 +128,8 @@ import org.slf4j.LoggerFactory;
  * @author Yordan Zhelev - Added thing disabling mechanism
  * @author Björn Lange - Ignore illegal thing status transitions instead of throwing IllegalArgumentException
  * @author Jan N. Klug - Add thing update mechanism
+ * @author Christopher Smith - Resolve variable references in effective configurations
+ * @author Christopher Smith - Hold Things until their variable references resolve
  */
 @NonNullByDefault
 @Component(immediate = true, service = { ThingTypeMigrationService.class, ThingManager.class })
@@ -134,6 +146,9 @@ public class ThingManagerImpl implements ReadyTracker, ThingManager, ThingTracke
     private static final String THING_STATUS_STORAGE_NAME = "thing_status_storage";
     private static final String FORCE_REMOVE_THREAD_POOL_NAME = "forceRemove";
     private static final String THING_MANAGER_THREAD_POOL_NAME = "thingManager";
+    private static final String ENV_NAMESPACE = "ENV";
+    private static final Duration FIRST_RESOLUTION_RETRY_DELAY = Duration.ofSeconds(10);
+    private static final Duration MAX_RESOLUTION_RETRY_DELAY = Duration.ofMinutes(5);
 
     private final Logger logger = LoggerFactory.getLogger(ThingManagerImpl.class);
 
@@ -149,12 +164,24 @@ public class ThingManagerImpl implements ReadyTracker, ThingManager, ThingTracke
     private final Map<ThingUID, Thing> things = new ConcurrentHashMap<>();
     private final Map<ThingUID, Lock> thingLocks = new ConcurrentHashMap<>();
     private final Set<ThingUID> thingUpdatedLock = ConcurrentHashMap.newKeySet();
+    private final Map<ThingUID, PendingResolution> pendingResolutions = new ConcurrentHashMap<>();
+    private final Consumer<String> referencesChangedListener = this::referencesChanged;
+
+    /**
+     * A Thing that waits until its variable references can be resolved.
+     *
+     * @param delay the delay of the scheduled retry
+     * @param retry the scheduled retry
+     */
+    private record PendingResolution(Duration delay, ScheduledFuture<?> retry) {
+    }
 
     protected final ChannelGroupTypeRegistry channelGroupTypeRegistry;
     protected final ChannelTypeRegistry channelTypeRegistry;
     protected final CommunicationManager communicationManager;
     protected final ConfigDescriptionRegistry configDescriptionRegistry;
     protected final ConfigDescriptionValidator configDescriptionValidator;
+    private final ConfigurationResolver configurationResolver;
     private final EventPublisher eventPublisher;
     protected final ThingTypeRegistry thingTypeRegistry;
     protected final ItemChannelLinkRegistry itemChannelLinkRegistry;
@@ -181,6 +208,7 @@ public class ThingManagerImpl implements ReadyTracker, ThingManager, ThingTracke
             final @Reference CommunicationManager communicationManager,
             final @Reference ConfigDescriptionRegistry configDescriptionRegistry,
             final @Reference ConfigDescriptionValidator configDescriptionValidator,
+            final @Reference ConfigurationResolver configurationResolver,
             final @Reference EventPublisher eventPublisher,
             final @Reference ItemChannelLinkRegistry itemChannelLinkRegistry,
             final @Reference ReadyService readyService, //
@@ -197,6 +225,7 @@ public class ThingManagerImpl implements ReadyTracker, ThingManager, ThingTracke
         this.communicationManager = communicationManager;
         this.configDescriptionRegistry = configDescriptionRegistry;
         this.configDescriptionValidator = configDescriptionValidator;
+        this.configurationResolver = configurationResolver;
         this.eventPublisher = eventPublisher;
         this.itemChannelLinkRegistry = itemChannelLinkRegistry;
         this.readyService = readyService;
@@ -212,10 +241,12 @@ public class ThingManagerImpl implements ReadyTracker, ThingManager, ThingTracke
         this.thingRegistry.addThingTracker(this);
         readyService.registerTracker(this, new ReadyMarkerFilter().withType(StartLevelService.STARTLEVEL_MARKER_TYPE)
                 .withIdentifier(Integer.toString(StartLevelService.STARTLEVEL_STATES)));
+        configurationResolver.addChangeListener(referencesChangedListener);
     }
 
     @Deactivate
     protected synchronized void deactivate() {
+        configurationResolver.removeChangeListener(referencesChangedListener);
         thingRegistry.removeThingTracker(this);
         for (ThingHandlerFactory factory : thingHandlerFactories) {
             removeThingHandlerFactory(factory);
@@ -231,6 +262,7 @@ public class ThingManagerImpl implements ReadyTracker, ThingManager, ThingTracke
             prerequisiteCheckerJob.cancel(true);
             this.prerequisiteCheckerJob = null;
         }
+        pendingResolutions.keySet().forEach(this::cancelPendingResolution);
     }
 
     protected void thingUpdated(final Thing thing) {
@@ -399,6 +431,7 @@ public class ThingManagerImpl implements ReadyTracker, ThingManager, ThingTracke
         }
 
         missingPrerequisites.remove(thing.getUID());
+        cancelPendingResolution(thing.getUID());
     }
 
     @Override
@@ -435,7 +468,21 @@ public class ThingManagerImpl implements ReadyTracker, ThingManager, ThingTracke
                         newThing.setHandler(thingHandler);
 
                         try {
-                            validate(newThing, thingTypeRegistry.getThingType(newThing.getThingTypeUID()));
+                            ThingType thingType = thingTypeRegistry.getThingType(newThing.getThingTypeUID());
+                            validate(newThing, thingType);
+                            RuntimeException unresolvable = findUnresolvableReference(newThing, thingType);
+                            if (unresolvable != null) {
+                                final ThingHandlerFactory thingHandlerFactory = findThingHandlerFactory(
+                                        newThing.getThingTypeUID());
+                                if (thingHandlerFactory != null) {
+                                    if (newThing instanceof Bridge bridge) {
+                                        unregisterAndDisposeChildHandlers(bridge, thingHandlerFactory);
+                                    }
+                                    disposeHandler(newThing, thingHandler);
+                                    holdUntilResolvable(newThing, unresolvable);
+                                }
+                                return;
+                            }
                             safeCaller.create(thingHandler, ThingHandler.class).build().thingUpdated(newThing);
                         } catch (ConfigValidationException e) {
                             final ThingHandlerFactory thingHandlerFactory = findThingHandlerFactory(
@@ -628,6 +675,12 @@ public class ThingManagerImpl implements ReadyTracker, ThingManager, ThingTracke
 
             try {
                 validate(thing, thingType);
+                RuntimeException unresolvable = findUnresolvableReference(thing, thingType);
+                if (unresolvable != null) {
+                    holdUntilResolvable(thing, unresolvable);
+                    return;
+                }
+                cancelPendingResolution(thingUID);
 
                 if (ThingStatus.REMOVING.equals(thing.getStatus())) {
                     // preserve REMOVING state so the callback can later decide to remove the thing after it has been
@@ -639,12 +692,166 @@ public class ThingManagerImpl implements ReadyTracker, ThingManager, ThingTracke
                 }
                 doInitializeHandler(handler);
             } catch (ConfigValidationException e) {
+                cancelPendingResolution(thingUID);
                 setThingStatus(thing, buildStatusInfo(ThingStatus.UNINITIALIZED,
                         ThingStatusDetail.HANDLER_CONFIGURATION_PENDING, e.getValidationMessages(null).toString()));
             }
         } finally {
             lock.unlock();
         }
+    }
+
+    /**
+     * Resolves the variable references of a Thing and its channels without keeping the resolved values.
+     * <p>
+     * A failed <code>${ENV:}</code> reference in a configuration without other kinds of references is not reported,
+     * because the handler then gets the reference as text, as before the framework resolved references.
+     *
+     * @return the failure, or <code>null</code> if all references can be resolved now
+     */
+    private @Nullable RuntimeException findUnresolvableReference(Thing thing, @Nullable ThingType thingType) {
+        try {
+            checkResolvable(thingType, thing.getUID(), thing.getConfiguration());
+            for (Channel channel : thing.getChannels()) {
+                ChannelTypeUID channelTypeUID = channel.getChannelTypeUID();
+                ChannelType channelType = channelTypeUID == null ? null
+                        : channelTypeRegistry.getChannelType(channelTypeUID);
+                checkResolvable(channelType, channel.getUID(), channel.getConfiguration());
+            }
+        } catch (VariableResolutionException | ConfigValidationException e) {
+            return e;
+        }
+        return null;
+    }
+
+    private void checkResolvable(@Nullable AbstractDescriptionType prototype, UID targetUID,
+            Configuration configuration) throws VariableResolutionException, ConfigValidationException {
+        if (!VariableReferences.containsReference(configuration)) {
+            return;
+        }
+        try {
+            resolveEffectiveConfiguration(prototype, targetUID, configuration);
+        } catch (VariableResolutionException e) {
+            if (!ENV_NAMESPACE.equals(e.getNamespace()) || configuration.getProperties().values().stream()
+                    .anyMatch(ThingManagerImpl::containsNonEnvReference)) {
+                throw e;
+            }
+        }
+    }
+
+    private static boolean containsNonEnvReference(@Nullable Object value) {
+        if (value instanceof String string) {
+            Matcher matcher = VariableReferences.REFERENCE_PATTERN.matcher(string);
+            while (matcher.find()) {
+                if (!ENV_NAMESPACE.equals(matcher.group("namespace"))) {
+                    return true;
+                }
+            }
+        } else if (value instanceof Collection<?> collection) {
+            return collection.stream().anyMatch(ThingManagerImpl::containsNonEnvReference);
+        }
+        return false;
+    }
+
+    /**
+     * Takes over a Thing whose handler disposed itself because its configuration cannot be resolved, see
+     * {@link ThingHandlerCallback#configurationUnresolvable(Thing)}. If the references can be resolved by now, the
+     * handler is initialized at once.
+     *
+     * @param thing the Thing whose handler was disposed
+     */
+    void handlerConfigurationUnresolvable(Thing thing) {
+        Lock lock = getLockForThing(thing.getUID());
+        lock.lock();
+        try {
+            if (!isHandlerRegistered(thing)) {
+                return;
+            }
+            RuntimeException unresolvable = findUnresolvableReference(thing,
+                    thingTypeRegistry.getThingType(thing.getThingTypeUID()));
+            if (unresolvable != null) {
+                if (thing instanceof Bridge bridge) {
+                    ThingHandlerFactory thingHandlerFactory = findThingHandlerFactory(thing.getThingTypeUID());
+                    if (thingHandlerFactory != null) {
+                        unregisterAndDisposeChildHandlers(bridge, thingHandlerFactory);
+                    }
+                }
+                holdUntilResolvable(thing, unresolvable);
+                return;
+            }
+            setThingStatus(thing, buildStatusInfo(ThingStatus.UNINITIALIZED, ThingStatusDetail.NONE));
+            initializeHandler(thing);
+        } finally {
+            lock.unlock();
+        }
+    }
+
+    /**
+     * Keeps a Thing uninitialized until its variable references resolve. The Thing is retried when the resolvers
+     * report a change, and after a delay that doubles with each failed attempt. A malformed reference is not retried,
+     * because only a configuration change can fix it.
+     */
+    private void holdUntilResolvable(Thing thing, RuntimeException failure) {
+        ThingUID thingUID = thing.getUID();
+        String description = failure instanceof ConfigValidationException e ? e.getValidationMessages(null).toString()
+                : failure.getMessage();
+        logger.debug("Thing '{}' waits until its configuration can be resolved: {}", thingUID, description);
+        setThingStatus(thing, buildStatusInfo(ThingStatus.UNINITIALIZED,
+                ThingStatusDetail.HANDLER_CONFIGURATION_PENDING, description));
+
+        PendingResolution previous = pendingResolutions.remove(thingUID);
+        if (previous != null) {
+            previous.retry().cancel(false);
+        }
+        if (failure instanceof VariableResolutionException e && e.getReason() == Reason.MALFORMED) {
+            return;
+        }
+        Duration delay = previous == null ? FIRST_RESOLUTION_RETRY_DELAY
+                : min(previous.delay().multipliedBy(2), MAX_RESOLUTION_RETRY_DELAY);
+        ScheduledFuture<?> retry = scheduler.schedule(() -> retryPendingResolution(thingUID), delay.toMillis(),
+                TimeUnit.MILLISECONDS);
+        pendingResolutions.put(thingUID, new PendingResolution(delay, retry));
+    }
+
+    private static Duration min(Duration duration, Duration other) {
+        return duration.compareTo(other) <= 0 ? duration : other;
+    }
+
+    private void retryPendingResolution(ThingUID thingUID) {
+        Thing thing = things.get(thingUID);
+        if (thing == null || thing.getStatus() != ThingStatus.UNINITIALIZED
+                || thing.getStatusInfo().getStatusDetail() != ThingStatusDetail.HANDLER_CONFIGURATION_PENDING
+                || !isHandlerRegistered(thing)) {
+            cancelPendingResolution(thingUID);
+            return;
+        }
+        initializeHandler(thing);
+    }
+
+    private void cancelPendingResolution(ThingUID thingUID) {
+        PendingResolution pending = pendingResolutions.remove(thingUID);
+        if (pending != null) {
+            pending.retry().cancel(false);
+        }
+    }
+
+    /**
+     * Called by the {@link ConfigurationResolver} when the resolved values of a namespace may have changed. Running
+     * Things are not affected; only Things that wait for their references are retried.
+     */
+    private void referencesChanged(String namespace) {
+        for (ThingUID thingUID : pendingResolutions.keySet()) {
+            scheduler.execute(() -> retryPendingResolution(thingUID));
+        }
+    }
+
+    /**
+     * Returns the delay of the scheduled retry of a Thing that waits for its variable references.
+     */
+    @Nullable
+    Duration getResolutionRetryDelay(ThingUID thingUID) {
+        PendingResolution pending = pendingResolutions.get(thingUID);
+        return pending == null ? null : pending.delay();
     }
 
     private void validate(Thing thing, @Nullable ThingType thingType) throws ConfigValidationException {
@@ -685,7 +892,73 @@ public class ThingManagerImpl implements ReadyTracker, ThingManager, ThingTracke
             return;
         }
 
-        configDescriptionValidator.validate(configuration.getProperties(), configDescriptionURI);
+        configDescriptionValidator.validateUnresolved(configuration.getProperties(), configDescriptionURI);
+    }
+
+    /**
+     * Resolves the variable references in a configuration, normalizes the resolved values and validates the result.
+     * See {@link ThingHandlerCallback#resolveConfiguration(Thing, Configuration)}.
+     *
+     * @param prototype the Thing type or channel type, or <code>null</code> if it is not known
+     * @param targetUID the UID of the Thing or channel
+     * @param configuration the configuration with references
+     * @return a new configuration with resolved values
+     * @throws VariableResolutionException if a reference cannot be resolved
+     * @throws ConfigValidationException if the resolved configuration is not valid
+     */
+    Configuration resolveEffectiveConfiguration(@Nullable AbstractDescriptionType prototype, UID targetUID,
+            Configuration configuration) throws VariableResolutionException, ConfigValidationException {
+        Configuration resolved = VariableReferences.containsReference(configuration)
+                ? configurationResolver.resolve(configuration, targetUID.toString())
+                : new Configuration(configuration.getProperties());
+
+        URI configDescriptionURI = prototype == null ? null : prototype.getConfigDescriptionURI();
+        if (configDescriptionURI == null) {
+            return resolved;
+        }
+
+        Set<String> referencedKeys = configuration.keySet().stream()
+                .filter(key -> VariableReferences.containsReference(configuration.get(key)))
+                .collect(Collectors.toSet());
+        ConfigDescription configDescription = configDescriptionRegistry.getConfigDescription(configDescriptionURI);
+        if (configDescription != null) {
+            Map<String, ConfigDescriptionParameter> parameters = configDescription.toParametersMap();
+            for (String key : referencedKeys) {
+                ConfigDescriptionParameter parameter = parameters.get(key);
+                Object value = resolved.get(key);
+                if (parameter != null && value != null) {
+                    resolved.put(key, ConfigUtil.normalizeType(value, parameter));
+                }
+            }
+        }
+
+        try {
+            configDescriptionValidator.validate(resolved.getProperties(), configDescriptionURI);
+        } catch (ConfigValidationException e) {
+            throw withoutResolvedValues(e, referencedKeys);
+        }
+        return resolved;
+    }
+
+    /**
+     * Validation messages can contain the rejected value, and they reach logs, the Thing status and REST responses.
+     * If a value that a reference resolved to is rejected, all messages are replaced by messages that name only the
+     * kind of violation.
+     */
+    private ConfigValidationException withoutResolvedValues(ConfigValidationException e, Set<String> referencedKeys) {
+        Map<String, String> messageKeys = e.getValidationMessageKeys();
+        if (messageKeys.keySet().stream().noneMatch(referencedKeys::contains)) {
+            return e;
+        }
+        List<ConfigValidationMessage> messages = messageKeys.entrySet().stream()
+                .map(entry -> referencedKeys.contains(entry.getKey())
+                        ? new ConfigValidationMessage(entry.getKey(),
+                                "The resolved value of the reference is not valid ({0}).", "reference_value_invalid",
+                                entry.getValue())
+                        : new ConfigValidationMessage(entry.getKey(), "The value is not valid ({0}).", "value_invalid",
+                                entry.getValue()))
+                .toList();
+        return new ConfigValidationException(bundleContext.getBundle(), translationProvider, messages);
     }
 
     private void normalizeThingConfiguration(Thing thing) throws ConfigValidationException {
@@ -791,6 +1064,7 @@ public class ThingManagerImpl implements ReadyTracker, ThingManager, ThingTracke
 
         setThingStatus(thing, buildStatusInfo(ThingStatus.UNINITIALIZED, detail));
         thingHandlers.remove(thing.getUID());
+        cancelPendingResolution(thing.getUID());
         synchronized (thingHandlersByFactory) {
             final Set<ThingHandler> thingHandlers = thingHandlersByFactory.get(thingHandlerFactory);
             if (thingHandlers != null) {
@@ -1065,6 +1339,7 @@ public class ThingManagerImpl implements ReadyTracker, ThingManager, ThingTracke
             }
 
             if (!disposed) {
+                cancelPendingResolution(thingUID);
                 // Only set the correct status to the thing. There is no handler to be disposed
                 setThingStatus(thing, buildStatusInfo(ThingStatus.UNINITIALIZED, ThingStatusDetail.DISABLED));
             }
