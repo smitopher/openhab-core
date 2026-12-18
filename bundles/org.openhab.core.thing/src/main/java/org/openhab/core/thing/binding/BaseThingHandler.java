@@ -12,6 +12,7 @@
  */
 package org.openhab.core.thing.binding;
 
+import java.math.BigDecimal;
 import java.util.Collection;
 import java.util.Collections;
 import java.util.HashMap;
@@ -19,8 +20,10 @@ import java.util.Map;
 import java.util.Map.Entry;
 import java.util.Objects;
 import java.util.Optional;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.atomic.AtomicReference;
+import java.util.function.Supplier;
 import java.util.regex.Matcher;
 
 import org.eclipse.jdt.annotation.NonNullByDefault;
@@ -72,6 +75,8 @@ import org.slf4j.LoggerFactory;
  * @author Andrew Fiddian-Green - Added semanticEquipmentTag
  * @author Christopher Smith - Keep configuration values out of logs
  * @author Christopher Smith - Resolve variable references through the framework
+ * @author Christopher Smith - Keep variable references when the handler saves its configuration
+ * @author Christopher Smith - Added resolved channel configurations
  */
 @NonNullByDefault
 public abstract class BaseThingHandler implements ThingHandler {
@@ -87,8 +92,8 @@ public abstract class BaseThingHandler implements ThingHandler {
 
     /**
      * A resolved configuration with the raw configuration it was resolved from. Subclasses can assign {@link #thing}
-     * directly, which does not replace the cached entry, so an entry is used only while its raw configuration matches
-     * the configuration of the thing.
+     * directly, which does not replace the cached entries, so an entry is used only while its raw configuration matches
+     * the configuration of the thing or channel.
      */
     private record ResolvedConfig(Configuration raw, Configuration resolved) {
 
@@ -108,6 +113,14 @@ public abstract class BaseThingHandler implements ThingHandler {
      * The raw configuration for which {@link #getConfig()} last warned about a failed <code>${ENV:}</code> reference.
      */
     private final AtomicReference<@Nullable Configuration> warnedRawConfig = new AtomicReference<>();
+
+    private final Map<ChannelUID, ResolvedConfig> resolvedChannelConfigs = new ConcurrentHashMap<>();
+
+    /**
+     * The raw configurations for which {@link #getChannelConfig(ChannelUID)} last warned about a failed
+     * <code>${ENV:}</code> reference, by channel.
+     */
+    private final Map<ChannelUID, Configuration> warnedRawChannelConfigs = new ConcurrentHashMap<>();
 
     private @Nullable ThingHandlerCallback callback;
 
@@ -229,6 +242,7 @@ public abstract class BaseThingHandler implements ThingHandler {
         synchronized (this) {
             this.thing = thing;
             this.resolvedConfig = ResolvedConfig.of(thing.getConfiguration(), resolvedConfiguration);
+            resolvedChannelConfigs.clear();
         }
     }
 
@@ -331,6 +345,25 @@ public abstract class BaseThingHandler implements ThingHandler {
     }
 
     /**
+     * Resolves the variable references in a channel configuration. See
+     * {@link #resolve(Thing, Configuration, ThingHandlerCallback, boolean)}.
+     *
+     * @throws IllegalArgumentException if a reference cannot be resolved
+     * @throws ConfigValidationException if the resolved configuration is not valid
+     */
+    @SuppressWarnings("deprecation")
+    private static Configuration resolve(Channel channel, Configuration raw, @Nullable ThingHandlerCallback callback) {
+        if (callback != null && VariableReferences.containsReference(raw)) {
+            // a callback mock without a stub returns null
+            Optional<Configuration> resolved = Optional.ofNullable(callback.resolveConfiguration(channel, raw));
+            if (resolved.isPresent()) {
+                return resolved.get();
+            }
+        }
+        return ConfigUtil.resolveVariables(raw);
+    }
+
+    /**
      * Validates a channel configuration. A configuration with variable references is validated after resolution.
      *
      * @throws IllegalArgumentException if a reference cannot be resolved
@@ -373,6 +406,120 @@ public abstract class BaseThingHandler implements ThingHandler {
             return collection.stream().anyMatch(BaseThingHandler::containsNonEnvReference);
         }
         return false;
+    }
+
+    /**
+     * Finds the keys of an updated configuration that hold the resolved value of a variable reference in the current
+     * configuration. This happens when a handler saves a configuration that it built from {@link #getConfig()}. The
+     * update must keep the reference, so a secret is never stored as plain text.
+     * <p>
+     * Any other value replaces the reference, because the user can change a reference to a literal value.
+     *
+     * @return the references to keep, by key
+     */
+    private Map<String, Object> findReferencesToKeep(Configuration updated, @Nullable ThingHandlerCallback callback) {
+        Thing thing;
+        Configuration current;
+        Configuration resolved = null;
+        synchronized (this) {
+            thing = this.thing;
+            current = new Configuration(thing.getConfiguration());
+            ResolvedConfig cached = this.resolvedConfig;
+            if (cached != null) {
+                resolved = cached.resolvedIfCurrent(current);
+            }
+        }
+        return findReferencesToKeep(updated, current, resolved, () -> resolve(thing, current, callback, false),
+                "thing '" + thing.getUID() + "'");
+    }
+
+    /**
+     * Finds the keys of an updated channel configuration that hold the resolved value of a variable reference in the
+     * current channel configuration. This happens when a handler saves a channel configuration that it built from
+     * {@link #getChannelConfig(ChannelUID)}. See {@link #findReferencesToKeep(Configuration, ThingHandlerCallback)}.
+     *
+     * @return the references to keep, by key
+     */
+    private Map<String, Object> findReferencesToKeep(Channel updated, @Nullable ThingHandlerCallback callback) {
+        ChannelUID channelUID = updated.getUID();
+        Channel channel;
+        Configuration resolved = null;
+        synchronized (this) {
+            channel = this.thing.getChannel(channelUID);
+            ResolvedConfig cached = resolvedChannelConfigs.get(channelUID);
+            if (cached != null && channel != null) {
+                resolved = cached.resolvedIfCurrent(channel.getConfiguration());
+            }
+        }
+        if (channel == null) {
+            return Map.of();
+        }
+        Channel currentChannel = channel;
+        Configuration current = new Configuration(currentChannel.getConfiguration());
+        return findReferencesToKeep(updated.getConfiguration(), current, resolved,
+                () -> resolve(currentChannel, current, callback), "channel '" + channelUID + "'");
+    }
+
+    /**
+     * @param updated the configuration that the handler saves
+     * @param current a copy of the stored configuration
+     * @param resolved the cached resolved configuration, or <code>null</code> to resolve <code>current</code>
+     * @param resolver resolves <code>current</code>
+     * @param target the Thing or channel, for the log
+     * @return the references to keep, by key
+     */
+    private Map<String, Object> findReferencesToKeep(Configuration updated, Configuration current,
+            @Nullable Configuration resolved, Supplier<Configuration> resolver, String target) {
+        Map<String, Object> candidates = new HashMap<>();
+        for (String key : updated.keySet()) {
+            Object reference = current.get(key);
+            Object value = updated.get(key);
+            if (VariableReferences.containsReference(reference) && !VariableReferences.containsReference(value)) {
+                candidates.put(key, Objects.requireNonNull(reference));
+            }
+        }
+        if (candidates.isEmpty()) {
+            return Map.of();
+        }
+        if (resolved == null) {
+            try {
+                resolved = resolver.get();
+            } catch (IllegalArgumentException | ConfigValidationException e) {
+                // getConfig() fails or returns the references, so the handler cannot hold resolved values
+                return Map.of();
+            }
+        }
+        Configuration resolvedCurrent = resolved;
+        candidates.keySet().removeIf(key -> !isSameValue(updated.get(key), resolvedCurrent.get(key)));
+        if (!candidates.isEmpty()) {
+            logger.debug("Kept the variable references of keys {} in the configuration of {}", candidates.keySet(),
+                    target);
+        }
+        return candidates;
+    }
+
+    /**
+     * Compares a value that the handler saves with a resolved value. Without framework resolution, a resolved value is
+     * text that was not normalized, such as <code>"8080"</code>, while the handler can save a number or a boolean.
+     */
+    private static boolean isSameValue(@Nullable Object value, @Nullable Object other) {
+        if (value instanceof BigDecimal number && other instanceof BigDecimal otherNumber) {
+            return number.compareTo(otherNumber) == 0;
+        }
+        if (value instanceof String text && other != null && !(other instanceof String)) {
+            return isSameValue(other, text);
+        }
+        if (other instanceof String text && value != null && !(value instanceof String)) {
+            if (value instanceof BigDecimal number) {
+                try {
+                    return number.compareTo(new BigDecimal(text.trim())) == 0;
+                } catch (NumberFormatException e) {
+                    return false;
+                }
+            }
+            return value.toString().equals(text);
+        }
+        return Objects.equals(value, other);
     }
 
     /**
@@ -496,6 +643,93 @@ public abstract class BaseThingHandler implements ThingHandler {
      */
     protected <T> T getConfigAs(Class<T> configurationClass) {
         return getConfig().as(configurationClass);
+    }
+
+    /**
+     * Returns the configuration of a channel of the thing.
+     * Variable references such as <code>${SECRET:name}</code> are resolved by the framework, and the resolved values
+     * are normalized and validated against the configuration description of the channel type.
+     *
+     * <p>
+     * Do not persist the returned configuration, because it contains the resolved values instead of the references.
+     *
+     * <p>
+     * The resolved configuration is cached until the configuration of the channel changes. A value that changes in a
+     * secret provider reaches the handler only when the thing is updated or initialized again.
+     *
+     * <p>
+     * If the framework does not resolve the configuration, for example because the handler has no callback, only
+     * <code>${ENV:}</code> references are resolved, and the values are neither normalized nor validated.
+     *
+     * <p>
+     * If an <code>${ENV:}</code> reference cannot be resolved and the configuration has no other kind of reference, a
+     * warning is logged once for this configuration, and the configuration is returned with the references
+     * unresolved.
+     *
+     * @param channelUID the UID of a channel of the thing
+     * @return configuration of the channel
+     * @throws IllegalArgumentException if the thing has no channel with this UID, or if a <code>${SECRET:}</code> or
+     *             <code>${ENCRYPTED:}</code> reference cannot be resolved. For a reference, the framework throws a
+     *             {@link VariableResolutionException}.
+     * @throws ConfigValidationException if a resolved value does not match the configuration description
+     */
+    protected Configuration getChannelConfig(ChannelUID channelUID) {
+        Thing thing;
+        ThingHandlerCallback callback;
+        synchronized (this) {
+            thing = this.thing;
+            callback = this.callback;
+        }
+        Channel channel = thing.getChannel(channelUID);
+        if (channel == null) {
+            throw new IllegalArgumentException(
+                    "Thing '" + thing.getUID() + "' has no channel '" + channelUID.getId() + "'");
+        }
+        ResolvedConfig cached = resolvedChannelConfigs.get(channelUID);
+        Configuration resolvedChannelConfig = cached == null ? null
+                : cached.resolvedIfCurrent(channel.getConfiguration());
+        if (resolvedChannelConfig != null) {
+            return new Configuration(resolvedChannelConfig);
+        }
+        Configuration raw = new Configuration(channel.getConfiguration());
+        // resolution can take time, so no lock is held during it
+        try {
+            resolvedChannelConfig = resolve(channel, raw, callback);
+        } catch (IllegalArgumentException | ConfigValidationException e) {
+            if (!canUseRawConfiguration(e, raw)) {
+                throw e;
+            }
+            if (raw.equals(warnedRawChannelConfigs.put(channelUID, raw))) {
+                // a handler can read its configuration often, so the warning is logged once per configuration
+                logger.debug("Failed to resolve variables for configuration (keys {}) of channel '{}': {}",
+                        raw.keySet(), channelUID, e.getMessage());
+            } else {
+                logger.warn("Failed to resolve variables for configuration (keys {}) of channel '{}': {}", raw.keySet(),
+                        channelUID, e.getMessage());
+            }
+            return raw;
+        }
+        synchronized (this) {
+            Channel current = this.thing.getChannel(channelUID);
+            if (current != null && raw.equals(current.getConfiguration())) {
+                resolvedChannelConfigs.put(channelUID, new ResolvedConfig(raw, resolvedChannelConfig));
+            }
+        }
+        return new Configuration(resolvedChannelConfig);
+    }
+
+    /**
+     * Returns the configuration of a channel of the thing and transforms it to the given class. See
+     * {@link #getChannelConfig(ChannelUID)}.
+     *
+     * @param channelUID the UID of a channel of the thing
+     * @param configurationClass configuration class
+     * @return configuration of the channel in form of the given class
+     * @throws IllegalArgumentException if the thing has no channel with this UID, or if a reference cannot be resolved
+     * @throws ConfigValidationException if a resolved value does not match the configuration description
+     */
+    protected <T> T getChannelConfigAs(ChannelUID channelUID, Class<T> configurationClass) {
+        return getChannelConfig(channelUID).as(configurationClass);
     }
 
     /**
@@ -753,6 +987,9 @@ public abstract class BaseThingHandler implements ThingHandler {
      * {@link ThingHandlerCallback#validateConfigurationParameters(Thing, Map)}. It is also necessary to ensure that all
      * channel configurations are valid by calling
      * {@link ThingHandlerCallback#validateConfigurationParameters(Channel, Map)}.
+     * <p>
+     * If a configuration value is the resolved value of a variable reference in the current configuration, the
+     * reference is kept. This also applies to the configuration of each channel that the current thing has.
      *
      * @param thing thing, that was updated and should be persisted
      */
@@ -767,6 +1004,10 @@ public abstract class BaseThingHandler implements ThingHandler {
             logger.warn("Handler {} tried updating thing {} although the handler was already disposed.",
                     this.getClass().getSimpleName(), thing.getUID());
             return;
+        }
+        findReferencesToKeep(thing.getConfiguration(), callback).forEach(thing.getConfiguration()::put);
+        for (Channel channel : thing.getChannels()) {
+            findReferencesToKeep(channel, callback).forEach(channel.getConfiguration()::put);
         }
         @Nullable
         Configuration resolvedConfiguration;
@@ -812,6 +1053,7 @@ public abstract class BaseThingHandler implements ThingHandler {
         synchronized (this) {
             this.resolvedConfig = ResolvedConfig.of(thing.getConfiguration(), resolvedConfiguration);
             this.thing = thing;
+            resolvedChannelConfigs.clear();
             callback.thingUpdated(thing);
         }
     }
@@ -832,6 +1074,9 @@ public abstract class BaseThingHandler implements ThingHandler {
      *
      * Any method overriding this method has to make sure that only valid configurations are passed to the callback.
      * This can be achieved by calling {@link ThingHandlerCallback#validateConfigurationParameters(Thing, Map)}.
+     * <p>
+     * If a value is the resolved value of a variable reference in the current configuration, the reference is kept.
+     * This is the case for a configuration built from {@link #getConfig()}.
      *
      * @param configuration configuration, that was updated and should be persisted
      */
@@ -845,20 +1090,26 @@ public abstract class BaseThingHandler implements ThingHandler {
                     this.getClass().getSimpleName());
             return;
         }
+        Map<String, Object> referencesToKeep = findReferencesToKeep(configuration, callback);
+        Configuration updated = configuration;
+        if (!referencesToKeep.isEmpty()) {
+            updated = new Configuration(configuration);
+            referencesToKeep.forEach(updated::put);
+        }
         @Nullable
         Configuration resolvedConfiguration;
         try {
-            resolvedConfiguration = resolve(this.thing, configuration, callback, true);
+            resolvedConfiguration = resolve(this.thing, updated, callback, true);
         } catch (VariableResolutionException e) {
             if (isEnvFailure(e)) {
-                logger.warn("Attempt to apply configuration (keys {}) on thing '{}' blocked: {}",
-                        configuration.keySet(), thing.getUID(), e.getMessage());
+                logger.warn("Attempt to apply configuration (keys {}) on thing '{}' blocked: {}", updated.keySet(),
+                        thing.getUID(), e.getMessage());
                 return;
             }
             // the update keeps the references; getConfig() reports the failure to the handler
             resolvedConfiguration = null;
         } catch (IllegalArgumentException e) {
-            logger.warn("Attempt to apply configuration (keys {}) on thing '{}' blocked: {}", configuration.keySet(),
+            logger.warn("Attempt to apply configuration (keys {}) on thing '{}' blocked: {}", updated.keySet(),
                     thing.getUID(), e.getMessage());
             return;
         } catch (ConfigValidationException e) {
@@ -869,8 +1120,8 @@ public abstract class BaseThingHandler implements ThingHandler {
         }
         try {
             synchronized (this) {
-                this.resolvedConfig = ResolvedConfig.of(configuration, resolvedConfiguration);
-                this.thing.getConfiguration().setProperties(configuration.getProperties());
+                this.resolvedConfig = ResolvedConfig.of(updated, resolvedConfiguration);
+                this.thing.getConfiguration().setProperties(updated.getProperties());
                 callback.thingUpdated(thing);
             }
         } catch (RuntimeException e) {
