@@ -13,6 +13,7 @@
 package org.openhab.core.secrets.internal.platform;
 
 import static org.junit.jupiter.api.Assertions.*;
+import static org.junit.jupiter.api.Assumptions.assumeFalse;
 
 import java.io.IOException;
 import java.nio.charset.StandardCharsets;
@@ -281,6 +282,27 @@ public class Pkcs11BackendTest {
         assertReason("Every user can read or change the PIN file",
                 backend(library.toString(), null, ALIAS, pinFile.toString()));
         assertTrue(pins.isEmpty());
+    }
+
+    @Test
+    @DisabledOnOs(OS.WINDOWS)
+    public void explainsAPinFileThatTheOpenHABUserCannotRead() throws IOException {
+        Files.setPosixFilePermissions(pinFile, PosixFilePermissions.fromString("---------"));
+        // root reads every file, so the test needs a user without that right
+        assumeFalse(Files.isReadable(pinFile));
+
+        assertReason("The openHAB user cannot read the PIN file",
+                backend(library.toString(), null, ALIAS, pinFile.toString()));
+        assertTrue(pins.isEmpty());
+    }
+
+    @Test
+    @DisabledOnOs(OS.WINDOWS)
+    public void namesTheHostFileForADockerComposeSecret() throws IOException {
+        Files.setPosixFilePermissions(pinFile, PosixFilePermissions.fromString("rw-r--r--"));
+
+        assertReason("Docker Compose mounts a file secret from the host",
+                backend(library.toString(), null, ALIAS, pinFile.toString()));
     }
 
     @Test
