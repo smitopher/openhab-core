@@ -15,6 +15,7 @@ package org.openhab.core.secrets.internal.platform;
 import java.io.IOException;
 import java.nio.ByteBuffer;
 import java.nio.charset.StandardCharsets;
+import java.nio.file.AccessDeniedException;
 import java.nio.file.Files;
 import java.nio.file.LinkOption;
 import java.nio.file.Path;
@@ -199,6 +200,10 @@ class SecureEnclaveBackend implements PlatformBackend {
         long count;
         try {
             count = PlatformFiles.countSealedValues(directory);
+        } catch (AccessDeniedException e) {
+            return "The Secure Enclave key file " + keyFile + " does not exist, and the user that runs openHAB cannot"
+                    + " read the directory " + directory + ". Another user probably sealed the values in it, because"
+                    + " the directory belongs to the user that created it. Run openHAB as that user again.";
         } catch (IOException e) {
             return "Cannot read the directory " + directory + ": " + Pkcs11Backend.describe(e);
         }
