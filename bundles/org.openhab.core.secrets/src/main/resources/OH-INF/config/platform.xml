@@ -15,6 +15,7 @@
 				<option value="systemd-creds">systemd-creds (TPM)</option>
 				<option value="pkcs11">PKCS#11 token (YubiKey PIV, HSM)</option>
 				<option value="cng">Windows TPM (CNG)</option>
+				<option value="secure-enclave">macOS Secure Enclave</option>
 			</options>
 			<limitToOptions>true</limitToOptions>
 		</parameter>

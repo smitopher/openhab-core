@@ -68,6 +68,7 @@ public class PlatformSecureStorageManager {
     private final Pkcs11Backend.TokenOpener tokenOpener;
     private final BooleanSupplier tpmCanSealPin;
     private final CngProvider.Opener cngOpener;
+    private final SecureEnclaveProvider.Opener secureEnclaveOpener;
 
     // DS does not run activate, modified and deactivate at the same time
     private volatile @Nullable ServiceRegistration<PlatformSecureStorage> registration;
@@ -76,18 +77,21 @@ public class PlatformSecureStorageManager {
     @Activate
     public PlatformSecureStorageManager(BundleContext bundleContext, Map<String, Object> config) {
         this(bundleContext, config, System::getenv, Path.of(OpenHAB.getUserDataFolder(), "secrets", "platform"),
-                Pkcs11Token::open, () -> Pkcs11Pin.tpmCanSealPin(Path.of("/")), CngBackend::openPlatformProvider);
+                Pkcs11Token::open, () -> Pkcs11Pin.tpmCanSealPin(Path.of("/")), CngBackend::openPlatformProvider,
+                SecureEnclaveBackend::openPlatformProvider);
     }
 
     PlatformSecureStorageManager(BundleContext bundleContext, Map<String, Object> config,
             Function<String, @Nullable String> environment, Path sealedDirectory, Pkcs11Backend.TokenOpener tokenOpener,
-            BooleanSupplier tpmCanSealPin, CngProvider.Opener cngOpener) {
+            BooleanSupplier tpmCanSealPin, CngProvider.Opener cngOpener,
+            SecureEnclaveProvider.Opener secureEnclaveOpener) {
         this.bundleContext = bundleContext;
         this.environment = environment;
         this.sealedDirectory = sealedDirectory;
         this.tokenOpener = tokenOpener;
         this.tpmCanSealPin = tpmCanSealPin;
         this.cngOpener = cngOpener;
+        this.secureEnclaveOpener = secureEnclaveOpener;
         apply(config);
     }
 
@@ -147,6 +151,10 @@ public class PlatformSecureStorageManager {
         }
         if (CngBackend.ID.equals(backendId)) {
             return new CngBackend(stringValue(config.get(CONFIG_CNG_KEY_NAME)), sealedDirectory, cngOpener);
+        }
+        if (SecureEnclaveBackend.ID.equals(backendId)) {
+            return new SecureEnclaveBackend(sealedDirectory, sealedDirectory.resolveSibling(SecureEnclaveBackend.ID),
+                    secureEnclaveOpener);
         }
         return null;
     }

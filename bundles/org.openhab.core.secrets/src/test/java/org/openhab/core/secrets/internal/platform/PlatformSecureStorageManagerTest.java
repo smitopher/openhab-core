@@ -58,6 +58,7 @@ public class PlatformSecureStorageManagerTest {
     private final List<String> pins = new ArrayList<>();
     private boolean tpmCanSealPin;
     private final FakeCngProvider cngProvider = new FakeCngProvider();
+    private final FakeSecureEnclaveProvider secureEnclaveProvider = new FakeSecureEnclaveProvider();
 
     @BeforeEach
     public void setUp() throws IOException {
@@ -73,7 +74,7 @@ public class PlatformSecureStorageManagerTest {
                 tempDir.resolve("platform"), (library, slotListIndex, keyAlias, pin) -> {
                     pins.add(new String(pin));
                     return token;
-                }, () -> tpmCanSealPin, cngProvider::open);
+                }, () -> tpmCanSealPin, cngProvider::open, secureEnclaveProvider::open);
     }
 
     private Map<String, Object> pkcs11Config() throws IOException {
@@ -230,12 +231,40 @@ public class PlatformSecureStorageManagerTest {
     }
 
     @Test
+    public void registersSecureEnclaveBackendWithTheKeyFileNextToTheSealedValues() {
+        PlatformSecureStorageManager manager = createManager(
+                Map.of(PlatformSecureStorageManager.CONFIG_BACKEND, SecureEnclaveBackend.ID));
+
+        ArgumentCaptor<PlatformSecureStorage> storage = ArgumentCaptor.forClass(PlatformSecureStorage.class);
+        verify(bundleContext).registerService(eq(PlatformSecureStorage.class), storage.capture(), any());
+        assertEquals(SecureEnclaveBackend.ID, storage.getValue().getBackendId());
+        assertTrue(Files
+                .isRegularFile(tempDir.resolve(SecureEnclaveBackend.ID).resolve(SecureEnclaveBackend.KEY_FILE_NAME)));
+
+        manager.deactivate();
+
+        assertTrue(secureEnclaveProvider.handedOut.get(0).closed);
+    }
+
+    @Test
+    @DisabledOnOs(OS.MAC)
+    public void registersNothingForSecureEnclaveOffMacOs() {
+        new PlatformSecureStorageManager(bundleContext,
+                Map.of(PlatformSecureStorageManager.CONFIG_BACKEND, SecureEnclaveBackend.ID), variable -> null,
+                tempDir.resolve("platform"), (library, slotListIndex, keyAlias, pin) -> token, () -> false,
+                CngBackend::openPlatformProvider, SecureEnclaveBackend::openPlatformProvider);
+
+        verify(bundleContext, never()).registerService(eq(PlatformSecureStorage.class),
+                any(PlatformSecureStorage.class), any());
+    }
+
+    @Test
     @DisabledOnOs(OS.WINDOWS)
     public void registersNothingForCngOffWindows() {
         new PlatformSecureStorageManager(bundleContext,
                 Map.of(PlatformSecureStorageManager.CONFIG_BACKEND, CngBackend.ID), variable -> null,
                 tempDir.resolve("platform"), (library, slotListIndex, keyAlias, pin) -> token, () -> false,
-                CngBackend::openPlatformProvider);
+                CngBackend::openPlatformProvider, SecureEnclaveBackend::openPlatformProvider);
 
         verify(bundleContext, never()).registerService(eq(PlatformSecureStorage.class),
                 any(PlatformSecureStorage.class), any());
