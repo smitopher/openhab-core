@@ -400,6 +400,7 @@ B3 and B4 still need a run with a hardware token before their pull requests open
 1. **The JWT signing key.** `userdata/secrets/` already holds the REST API's JWT signing key in plaintext. Should a later change move it into platform secure storage?
 1. **Fields in a secret.** Answered in Revision 10 for OpenBao: the add-on reads the field after `#`, or the field `value` without `#` (section 4). Core has no rule for fields, so each provider defines its own. Other stores, such as 1Password, also keep several fields in one item.
 1. **TLS client keys in hardware.** Which phase gets the TLS identity API (section 3)? Is `tpm2-pkcs11` an acceptable way for a Linux TPM to sign, given that it adds a PKCS#11 library and its own store of wrapped keys?
+1. **OpenBao's Kubernetes auth method.** In a Kubernetes pod, the add-on could log in to OpenBao with the service account token of the pod, through the `kubernetes` auth method of OpenBao. Then no `secret_id`, no PIN file and no USB token exist. The cluster issues the token for one pod and one audience, and replaces it about every hour. But the token is a bearer token in a file that the pod can read, and the cluster protects it, not hardware. Does rule 1 permit it on Kubernetes?
 1. **Leased secrets.** OpenBao's Databases, LDAP, RabbitMQ and Kubernetes engines create credentials that expire, and OpenBao renews or rotates them. A Thing configuration holds a fixed value. These engines need lease renewal and a way to give the new value to the handler. For example, the framework could initialize the Thing again. Is this worth a later phase? Phase 2 covers only KV and Transit.
 
 **Revision 1:** added file-based installations, limited masking to exports, and listed admin access as not protected.
@@ -518,3 +519,7 @@ Claude Opus 5.5 the bot
 **Revision 20:**
 
 - Alpha images for Docker and Kubernetes go to the GitHub Container Registry of the fork, not to Docker Hub, with names and labels that mark them as unofficial (Phasing).
+
+**Revision 21:**
+
+- Added an open question about the Kubernetes auth method of OpenBao, which needs no `secret_id` but uses a bearer token that the cluster protects.
