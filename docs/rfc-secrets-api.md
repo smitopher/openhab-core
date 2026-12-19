@@ -162,7 +162,20 @@ Core does not permit these sources:
 - `secure-enclave` uses the same envelope format with a P-256 key in the Secure Enclave. A Secure Enclave key in the keychain needs a keychain entitlement, which `java` does not have. So the backend keeps the token object ID of the key, an opaque blob that only the Secure Enclave of the same Mac can use, in a key file next to the sealed values. When the token object ID is missing, the Security framework creates a new key and does not load the stored one. So the key file also holds the public key, and the backend compares it at every start. A damaged token object ID fails only at ECDH, so the backend also seals and opens a test value at every start. Like `cng`, the key has no PIN, and the backend does not create a new key while sealed values exist.
 - These checks catch configuration mistakes. They are not proof: core cannot tell a software token such as SoftHSM from hardware through PKCS#11.
 
-The preferred credential is a **TLS client certificate** whose private key never leaves the hardware (`pkcs11`). Then no bearer token exists anywhere. `PlatformSecureStorage` only seals and unseals values, so an add-on cannot use a key on the token for TLS yet. That needs a later core API. Until then, the credential is a token, for example an OpenBao AppRole `secret_id`, and core seals it with one of the backends above.
+The preferred credential is a **TLS client certificate** whose private key never leaves the hardware. Then no bearer token exists anywhere. Core cannot offer this yet, because TLS client authentication needs a key that signs (ECDSA), and the backends only seal and unseal values with ECDH. So the credential in the first release is a token, for example an OpenBao AppRole `secret_id`, and core seals it with one of the backends above.
+
+Certificate authentication needs a later core API for a TLS identity in hardware:
+
+- **An identity for each add-on.** The API gives an add-on a `KeyManager` or an `SslContextFactory.Client` for its key, never the key itself. Each add-on gets its own key, with the same scope rules as its secrets (section 5).
+- **Signatures in each backend.** The work differs for each backend:
+  - `pkcs11`: small. The `SunPKCS11` key store can supply a `KeyManagerFactory` directly, so a YubiKey or an HSM works almost unchanged.
+  - `secure-enclave`: medium. A small JCA `Signature` provider calls `SecKeyCreateSignature`. A `Signature` provider needs no JCE code signature.
+  - `cng`: medium. `NCryptSignHash` signs with a second key that the backend creates for signatures only. The JDK provider `SunMSCAPI` can perhaps use TPM keys from the Windows certificate store, but no test with EC keys of the Platform Crypto Provider exists yet.
+  - `systemd-creds`: large. A systemd credential can only seal a value. A TPM signature needs another path, such as `tpm2-pkcs11`, and that path is a `pkcs11` setup.
+- **The certificate lifecycle.** The backend creates the key and a certificate request in hardware. A CA signs the request, for example the OpenBao PKI engine. The add-on renews the certificate before it expires, without a restart, and an admin can revoke the certificate when a device is lost.
+- **OpenBao setup.** The `cert` auth method binds the certificate to the policy of the add-on. TLS must end at OpenBao, because a proxy that ends TLS removes the client certificate.
+
+Core already lets an add-on verify the OpenBao server. `HttpClientFactory` accepts an `SslContextFactory.Client`, and `TlsTrustManagerProvider` trusts a private CA or one pinned certificate for a host. Only the client key in hardware is missing.
 
 If no backend is available, the secrets add-on does not start. The rest of openHAB is unaffected.
 
@@ -374,6 +387,7 @@ B3 and B4 still need a run with a hardware token before their pull requests open
 1. **Embedded OpenBao.** Is openHAB willing to download, supervise and patch a security-critical binary?
 1. **The JWT signing key.** `userdata/secrets/` already holds the REST API's JWT signing key in plaintext. Should a later change move it into platform secure storage?
 1. **Fields in a secret.** Answered in Revision 10 for OpenBao: the add-on reads the field after `#`, or the field `value` without `#` (section 4). Core has no rule for fields, so each provider defines its own. Other stores, such as 1Password, also keep several fields in one item.
+1. **TLS client keys in hardware.** Which phase gets the TLS identity API (section 3)? Is `tpm2-pkcs11` an acceptable way for a Linux TPM to sign, given that it adds a PKCS#11 library and its own store of wrapped keys?
 1. **Leased secrets.** OpenBao's Databases, LDAP, RabbitMQ and Kubernetes engines create credentials that expire, and OpenBao renews or rotates them. A Thing configuration holds a fixed value. These engines need lease renewal and a way to give the new value to the handler. For example, the framework could initialize the Thing again. Is this worth a later phase? Phase 2 covers only KV and Transit.
 
 **Revision 1:** added file-based installations, limited masking to exports, and listed admin access as not protected.
@@ -477,3 +491,8 @@ Claude Opus 5.5 the bot
 - Added the `secure-enclave` backend: a Secure Enclave key in a key file instead of the keychain, so it needs no signed helper (section 3). It passed a manual test on an M2 Mac.
 - Moved `secure-enclave` to phase 1, and added it to the pull request list as B6.
 - Stated that `secure-enclave` supports only Apple Silicon on macOS 27, and that Intel Macs and earlier macOS versions are not tested and not supported (Platform support).
+
+**Revision 18:**
+
+- Described the missing core API for TLS client keys in hardware: an identity for each add-on, signatures in each backend, the certificate lifecycle and the OpenBao setup (section 3).
+- Added an open question about the phase of that API and about `tpm2-pkcs11`.
