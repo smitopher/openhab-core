@@ -20,6 +20,8 @@ import java.io.IOException;
 import java.math.BigDecimal;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.nio.file.attribute.PosixFileAttributeView;
+import java.nio.file.attribute.PosixFilePermissions;
 import java.util.ArrayList;
 import java.util.Dictionary;
 import java.util.HashMap;
@@ -79,8 +81,18 @@ public class PlatformSecureStorageManagerTest {
                 Files.writeString(tempDir.resolve("libykcs11.so"), "").toString(),
                 PlatformSecureStorageManager.CONFIG_PKCS11_SLOT_LIST_INDEX, new BigDecimal(0),
                 PlatformSecureStorageManager.CONFIG_PKCS11_KEY_ALIAS, "key",
-                PlatformSecureStorageManager.CONFIG_PKCS11_PIN_FILE,
-                Files.writeString(tempDir.resolve("pin"), "123456").toString());
+                PlatformSecureStorageManager.CONFIG_PKCS11_PIN_FILE, pinFile().toString());
+    }
+
+    /**
+     * Writes a PIN file that only the owner can read, because the backend refuses a PIN file that every user can read.
+     */
+    private Path pinFile() throws IOException {
+        Path file = Files.writeString(tempDir.resolve("pin"), "123456");
+        if (Files.getFileStore(file).supportsFileAttributeView(PosixFileAttributeView.class)) {
+            Files.setPosixFilePermissions(file, PosixFilePermissions.fromString("rw-------"));
+        }
+        return file;
     }
 
     @Test

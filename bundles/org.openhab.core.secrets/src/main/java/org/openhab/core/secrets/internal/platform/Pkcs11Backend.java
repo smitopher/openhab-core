@@ -15,6 +15,7 @@ package org.openhab.core.secrets.internal.platform;
 import java.io.IOException;
 import java.nio.ByteBuffer;
 import java.nio.channels.FileChannel;
+import java.nio.charset.StandardCharsets;
 import java.nio.file.FileSystems;
 import java.nio.file.Files;
 import java.nio.file.LinkOption;
@@ -52,6 +53,7 @@ import org.slf4j.LoggerFactory;
 class Pkcs11Backend implements PlatformBackend {
 
     static final String ID = "pkcs11";
+    private static final String SELF_TEST_NAME = "pkcs11-self-test";
     static final int MAX_PLAINTEXT_SIZE = 1024 * 1024;
 
     // The header of a blob is far below 4 KiB for every supported curve
@@ -158,18 +160,41 @@ class Pkcs11Backend implements PlatformBackend {
         } catch (PlatformKeyException e) {
             return describe(e);
         }
+        TokenKey opened;
         try {
-            token = opener.open(libraryPath, index, keyAlias, pin);
-            return null;
+            opened = opener.open(libraryPath, index, keyAlias, pin);
         } catch (PlatformKeyException e) {
             return describe(e);
         } finally {
             Arrays.fill(pin, '\0');
         }
+        try {
+            selfTest(opened);
+        } catch (GeneralSecurityException | PlatformKeyException e) {
+            opened.close();
+            return "The key '" + keyAlias + "' failed the ECDH self-test: " + describe(e)
+                    + ". A key without the CKA_DERIVE attribute fails this test. Create such a key again with that attribute.";
+        }
+        token = opened;
+        return null;
     }
 
     /**
-     * Joins the messages of an exception and its causes, so that a reason such as a locked PIN reaches the log.
+     * Seals and opens a test value. Logging in and reading the key does not show that the token runs ECDH with the
+     * key: a key without the CKA_DERIVE attribute fails only here. Without this test, values would seal but never open.
+     */
+    private static void selfTest(TokenKey token) throws GeneralSecurityException, PlatformKeyException {
+        byte[] value = SELF_TEST_NAME.getBytes(StandardCharsets.UTF_8);
+        byte[] opened = EcdhEnvelope.open(token, SELF_TEST_NAME,
+                EcdhEnvelope.seal(token.getPublicKey(), SELF_TEST_NAME, value));
+        if (!Arrays.equals(value, opened)) {
+            throw new PlatformKeyException("The test value changed");
+        }
+    }
+
+    /**
+     * Joins the messages of an exception and its causes, so that a reason such as a locked PIN reaches the log. A
+     * message that ends a sentence is followed by "Cause:", so that the next message does not continue the sentence.
      */
     static String describe(Throwable throwable) {
         StringBuilder description = new StringBuilder();
@@ -180,7 +205,7 @@ class Pkcs11Backend implements PlatformBackend {
                 continue;
             }
             if (!description.isEmpty()) {
-                description.append(": ");
+                description.append(description.charAt(description.length() - 1) == '.' ? " Cause: " : ": ");
             }
             description.append(message);
         }

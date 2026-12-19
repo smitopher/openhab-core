@@ -40,7 +40,7 @@
 			<label>PKCS#11 Key Alias</label>
 			<description>The alias of the EC key and its certificate on the token, for example "X.509 Certificate for
 				Key
-				Management" for YubiKey PIV slot 9d.</description>
+				Management" for YubiKey PIV slot 9d. The key must have the CKA_DERIVE attribute, which allows ECDH.</description>
 		</parameter>
 		<parameter name="pkcs11PinCredential" type="text">
 			<label>PKCS#11 PIN Credential</label>
@@ -53,7 +53,8 @@
 			<description>A file that holds the token PIN, readable only by the openHAB user. Only for a host where systemd cannot
 				seal the PIN with a TPM, such as a container without systemd. On a host with a TPM and systemd, openHAB refuses a
 				PIN file. The PIN is useless without the token. openHAB logs in once at each start and after each configuration
-				change, and each login with a wrong PIN uses one PIN attempt.</description>
+				change, and each login with a wrong PIN uses one PIN attempt. openHAB refuses a PIN file that every user can read or
+				change.</description>
 		</parameter>
 	</config-description>
 
