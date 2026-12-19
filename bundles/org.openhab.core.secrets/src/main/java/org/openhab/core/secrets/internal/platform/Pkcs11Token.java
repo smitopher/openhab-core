@@ -82,8 +82,7 @@ final class Pkcs11Token implements TokenKey {
         }
         Provider provider;
         try {
-            provider = base.configure("--name = " + PROVIDER_NAME + "\nlibrary = \"" + libraryName
-                    + "\"\nslotListIndex = " + slotListIndex + "\n");
+            provider = base.configure(providerConfig(libraryName, slotListIndex));
         } catch (ProviderException | IllegalArgumentException e) {
             throw new PlatformKeyException("Cannot load the PKCS#11 library '" + libraryName + "'", e);
         }
@@ -119,6 +118,19 @@ final class Pkcs11Token implements TokenKey {
             logout(provider);
             throw new PlatformKeyException("Cannot read the key '" + keyAlias + "' from the PKCS#11 token", e);
         }
+    }
+
+    /**
+     * The SunPKCS11 configuration. ECDH on the token derives a secret key object, and SunPKCS11 then reads its value.
+     * Some tokens, such as SoftHSM2, make derived keys sensitive by default, and then reading the value fails with
+     * <code>CKR_ATTRIBUTE_SENSITIVE</code>. The configuration asks for readable derived secret keys. This does not
+     * weaken the token key: the shared secret leaves the token anyway, because {@link EcdhEnvelope} runs HKDF in Java.
+     *
+     * @param libraryName the path of the PKCS#11 library, already checked for quotes and control characters
+     */
+    static String providerConfig(String libraryName, int slotListIndex) {
+        return "--name = " + PROVIDER_NAME + "\nlibrary = \"" + libraryName + "\"\nslotListIndex = " + slotListIndex
+                + "\nattributes(*, CKO_SECRET_KEY, *) = {\n  CKA_SENSITIVE = false\n  CKA_EXTRACTABLE = true\n}\n";
     }
 
     @Override
