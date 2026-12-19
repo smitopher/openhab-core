@@ -29,6 +29,7 @@ import java.nio.file.attribute.PosixFilePermissions;
 import java.util.Arrays;
 import java.util.Set;
 import java.util.regex.Pattern;
+import java.util.stream.Stream;
 
 import org.eclipse.jdt.annotation.NonNullByDefault;
 import org.openhab.core.secrets.PlatformKeyException;
@@ -49,8 +50,28 @@ final class PlatformFiles {
     }
 
     static void checkName(String name) {
-        if (!NAME_PATTERN.matcher(name).matches()) {
+        if (!isValidName(name)) {
             throw new IllegalArgumentException("Invalid credential name '" + name + "'");
+        }
+    }
+
+    static boolean isValidName(String name) {
+        return NAME_PATTERN.matcher(name).matches();
+    }
+
+    /**
+     * Counts the sealed values in a directory: the regular files with a valid name. Temporary files of
+     * {@link #write(Path, String, byte[])} start with a dot, so they do not count.
+     *
+     * @return the number of sealed values, or 0 if the directory does not exist
+     */
+    static long countSealedValues(Path directory) throws IOException {
+        if (!Files.isDirectory(directory, LinkOption.NOFOLLOW_LINKS)) {
+            return 0;
+        }
+        try (Stream<Path> files = Files.list(directory)) {
+            return files.filter(path -> Files.isRegularFile(path, LinkOption.NOFOLLOW_LINKS))
+                    .filter(path -> isValidName(String.valueOf(path.getFileName()))).count();
         }
     }
 

@@ -12,6 +12,7 @@
  */
 package org.openhab.core.secrets.internal.platform;
 
+import java.io.IOException;
 import java.nio.file.Files;
 import java.nio.file.LinkOption;
 import java.nio.file.Path;
@@ -30,7 +31,8 @@ import org.slf4j.LoggerFactory;
  * and stores the blobs in a directory.
  * <p>
  * The key belongs to the account that runs openHAB. The backend creates it on the first start, and it can only be used
- * by that account on this host. The blobs have the {@link EcdhEnvelope} format of the <code>pkcs11</code> backend.
+ * by that account on this host. It does not create a key while the directory holds sealed values, because a new key
+ * cannot open them. The blobs have the {@link EcdhEnvelope} format of the <code>pkcs11</code> backend.
  * <p>
  * The backend refuses the key if the provider does not report hardware or if the key can be exported. It never uses
  * another provider.
@@ -130,6 +132,10 @@ class CngBackend implements PlatformBackend {
             }
             key = provider.openKey(keyName);
             if (key == null) {
+                String reason = checkNoSealedValues();
+                if (reason != null) {
+                    return reason;
+                }
                 key = provider.createKey(keyName);
                 logger.info("Created the TPM key '{}' for the platform secure storage", keyName);
             }
@@ -152,6 +158,27 @@ class CngBackend implements PlatformBackend {
                 provider.close();
             }
         }
+    }
+
+    /**
+     * A new key cannot open values that an earlier key sealed. If the key is lost, for example because the profile of
+     * the openHAB account or the TPM was reset, the backend reports the lost key instead of creating a new key.
+     *
+     * @return <code>null</code> if the directory holds no sealed values, otherwise the reason why no key is created
+     */
+    private @Nullable String checkNoSealedValues() {
+        long count;
+        try {
+            count = PlatformFiles.countSealedValues(directory);
+        } catch (IOException e) {
+            return "Cannot read the directory " + directory + ": " + Pkcs11Backend.describe(e);
+        }
+        if (count == 0) {
+            return null;
+        }
+        return "The CNG key '" + keyName + "' does not exist in the key store of the openHAB account, but " + count
+                + " sealed values in " + directory + " need it. Restore the key, or delete the sealed values and"
+                + " store the credentials again.";
     }
 
     @Override

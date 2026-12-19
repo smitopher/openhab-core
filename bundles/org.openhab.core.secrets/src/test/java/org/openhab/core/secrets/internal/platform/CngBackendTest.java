@@ -110,13 +110,44 @@ public class CngBackendTest {
     }
 
     @Test
-    public void cannotOpenValuesOfAnotherKey() throws PlatformKeyException {
+    public void createsNoNewKeyWhenTheKeyIsLostButSealedValuesExist() throws PlatformKeyException {
         CngBackend first = availableBackend();
         first.store(NAME, "s3cr3t".getBytes(StandardCharsets.UTF_8));
         first.close();
         provider.keys.clear();
 
-        CngBackend second = availableBackend();
+        CngBackend second = backend(null);
+        String reason = second.getUnavailableReason();
+
+        assertNotNull(reason);
+        assertTrue(String.valueOf(reason).contains("does not exist"), reason);
+        assertTrue(String.valueOf(reason).contains("1 sealed values"), reason);
+        assertEquals(List.of(CngBackend.DEFAULT_KEY_NAME), provider.createdKeys);
+        assertTrue(provider.closed);
+        assertThrows(PlatformKeyException.class, () -> second.load(NAME));
+    }
+
+    @Test
+    public void ignoresTemporaryFilesAndOtherEntriesWhenItCreatesTheKey() throws IOException {
+        Path directory = Files.createDirectories(tempDir.resolve("platform"));
+        Files.writeString(directory.resolve(".1234.tmp"), "partial");
+        Files.createDirectory(directory.resolve("subdirectory"));
+
+        assertNull(backend(null).getUnavailableReason());
+
+        assertEquals(List.of(CngBackend.DEFAULT_KEY_NAME), provider.createdKeys);
+    }
+
+    @Test
+    public void cannotOpenValuesOfAnotherKey() throws PlatformKeyException, GeneralSecurityException {
+        CngBackend first = backend("first key");
+        assertNull(first.getUnavailableReason());
+        first.store(NAME, "s3cr3t".getBytes(StandardCharsets.UTF_8));
+        first.close();
+        provider.createKey("second key").close();
+
+        CngBackend second = backend("second key");
+        assertNull(second.getUnavailableReason());
 
         assertThrows(PlatformKeyException.class, () -> second.load(NAME));
     }
