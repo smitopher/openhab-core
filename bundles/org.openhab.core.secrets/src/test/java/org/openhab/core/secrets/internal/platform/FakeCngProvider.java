@@ -40,6 +40,10 @@ class FakeCngProvider implements CngProvider {
     final List<FakeKey> openedKeys = new ArrayList<>();
     final List<String> createdKeys = new ArrayList<>();
     int implementationType = IMPL_HARDWARE_FLAG;
+    // The value that an Infineon TPM 2.0 reported in the manual test
+    String platformType = "TPM-Version:2.0 -Level:0-Revision:1.16-VendorID:'IFX '-Firmware:458815.858368";
+    @Nullable
+    GeneralSecurityException platformTypeFailure;
     int exportPolicy;
     byte @Nullable [] publicBlob;
     @Nullable
@@ -63,6 +67,15 @@ class FakeCngProvider implements CngProvider {
     @Override
     public int getImplementationType() {
         return implementationType;
+    }
+
+    @Override
+    public String getPlatformType() throws GeneralSecurityException {
+        GeneralSecurityException failure = platformTypeFailure;
+        if (failure != null) {
+            throw failure;
+        }
+        return platformType;
     }
 
     @Override

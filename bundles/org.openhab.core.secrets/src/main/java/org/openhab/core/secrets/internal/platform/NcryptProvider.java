@@ -14,6 +14,7 @@ package org.openhab.core.secrets.internal.platform;
 
 import java.nio.ByteBuffer;
 import java.nio.ByteOrder;
+import java.nio.charset.StandardCharsets;
 import java.security.GeneralSecurityException;
 import java.util.Arrays;
 import java.util.Map;
@@ -50,6 +51,7 @@ final class NcryptProvider implements CngProvider {
     private static final WString ECC_PUBLIC_BLOB = new WString("ECCPUBLICBLOB");
     private static final WString KDF_RAW_SECRET = new WString("TRUNCATE");
     private static final WString IMPL_TYPE_PROPERTY = new WString("Impl Type");
+    private static final WString PLATFORM_TYPE_PROPERTY = new WString("PCP_PLATFORM_TYPE");
     private static final WString EXPORT_POLICY_PROPERTY = new WString("Export Policy");
 
     private static final Map<Integer, String> STATUS_NAMES = Map.ofEntries( //
@@ -147,6 +149,20 @@ final class NcryptProvider implements CngProvider {
     @Override
     public int getImplementationType() throws GeneralSecurityException {
         return getDword(provider, IMPL_TYPE_PROPERTY);
+    }
+
+    @Override
+    public String getPlatformType() throws GeneralSecurityException {
+        IntByReference size = new IntByReference();
+        check("NCryptGetProperty(" + PLATFORM_TYPE_PROPERTY + ")",
+                ncrypt.NCryptGetProperty(provider, PLATFORM_TYPE_PROPERTY, null, 0, size, NCRYPT_SILENT_FLAG));
+        byte[] bytes = new byte[size.getValue()];
+        check("NCryptGetProperty(" + PLATFORM_TYPE_PROPERTY + ")", ncrypt.NCryptGetProperty(provider,
+                PLATFORM_TYPE_PROPERTY, bytes, bytes.length, size, NCRYPT_SILENT_FLAG));
+        // A UTF-16LE string with a terminating null character
+        String value = new String(bytes, 0, Math.min(size.getValue(), bytes.length), StandardCharsets.UTF_16LE);
+        int end = value.indexOf('\0');
+        return end < 0 ? value : value.substring(0, end);
     }
 
     @Override

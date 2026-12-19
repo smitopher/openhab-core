@@ -209,6 +209,25 @@ public class CngBackendTest {
     }
 
     @Test
+    public void refusesTpm12BeforeItCreatesAKey() {
+        provider.platformType = "TPM-Version:1.2 -Level:2-Revision:116-VendorID:'IFX '-Firmware:4.40";
+
+        assertRefused("needs TPM 2.0, but this host has TPM 1.2");
+        assertTrue(provider.createdKeys.isEmpty());
+    }
+
+    @Test
+    public void continuesWhenTheTpmVersionIsUnknown() {
+        provider.platformType = "unexpected format";
+        assertNull(backend("first").getUnavailableReason());
+
+        provider.platformTypeFailure = new GeneralSecurityException("NTE_NOT_SUPPORTED");
+        assertNull(backend("second").getUnavailableReason());
+
+        assertEquals(List.of("first", "second"), provider.createdKeys);
+    }
+
+    @Test
     public void reportsWhyTheProviderCannotBeOpened() {
         provider.openFailure = new GeneralSecurityException("NCryptOpenStorageProvider failed with 0x80284001");
         CngBackend backend = backend(null);

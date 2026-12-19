@@ -48,6 +48,12 @@ interface CngProvider extends AutoCloseable {
     int getImplementationType() throws GeneralSecurityException;
 
     /**
+     * @return the <code>PCP_PLATFORM_TYPE</code> property of the provider, for example
+     *         <code>TPM-Version:2.0 -Level:0-Revision:1.16-VendorID:'IFX '-Firmware:458815.858368</code>
+     */
+    String getPlatformType() throws GeneralSecurityException;
+
+    /**
      * Opens a key of the current user.
      *
      * @param name the name of the key

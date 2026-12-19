@@ -19,6 +19,8 @@ import java.nio.file.Path;
 import java.security.GeneralSecurityException;
 import java.util.Locale;
 import java.util.Optional;
+import java.util.regex.Matcher;
+import java.util.regex.Pattern;
 
 import org.eclipse.jdt.annotation.NonNullByDefault;
 import org.eclipse.jdt.annotation.Nullable;
@@ -45,6 +47,8 @@ class CngBackend implements PlatformBackend {
     static final String ID = "cng";
     static final String DEFAULT_KEY_NAME = "openHAB Platform Secure Storage";
     static final int MAX_PLAINTEXT_SIZE = 1024 * 1024;
+
+    private static final Pattern TPM_VERSION = Pattern.compile("TPM-Version:(\\d{1,3})\\.(\\d{1,3})");
 
     // The header of a P-256 blob is below 128 bytes
     private static final int MAX_BLOB_SIZE = MAX_PLAINTEXT_SIZE + 4096;
@@ -130,6 +134,10 @@ class CngBackend implements PlatformBackend {
                 return "The CNG provider does not keep keys in hardware (implementation type 0x"
                         + Integer.toHexString(implementationType) + ")";
             }
+            String versionReason = checkTpmVersion(provider);
+            if (versionReason != null) {
+                return versionReason;
+            }
             key = provider.openKey(keyName);
             if (key == null) {
                 String reason = checkNoSealedValues();
@@ -158,6 +166,35 @@ class CngBackend implements PlatformBackend {
                 provider.close();
             }
         }
+    }
+
+    /**
+     * The Platform Crypto Provider supports ECDH keys only on TPM 2.0. A TPM 1.2 would fail later with a CNG status
+     * code,
+     * so the backend names the cause first. If the provider does not report a version that the backend can read, the
+     * backend continues, and key creation shows whether the TPM supports ECDH.
+     *
+     * @return <code>null</code> if the TPM is version 2 or later or the version is unknown, otherwise the reason
+     */
+    private @Nullable String checkTpmVersion(CngProvider provider) {
+        String platformType;
+        try {
+            platformType = provider.getPlatformType();
+        } catch (GeneralSecurityException e) {
+            logger.debug("Cannot read the TPM version: {}", Pkcs11Backend.describe(e));
+            return null;
+        }
+        logger.debug("The Platform Crypto Provider reports '{}'", platformType);
+        Matcher matcher = TPM_VERSION.matcher(platformType);
+        if (!matcher.find()) {
+            return null;
+        }
+        if (Integer.parseInt(matcher.group(1)) >= 2) {
+            return null;
+        }
+        String version = matcher.group(1) + "." + matcher.group(2);
+        return "The cng backend needs TPM 2.0, but this host has TPM " + version + ", which cannot hold the ECDH key."
+                + " If the firmware can switch the TPM to version 2.0, switch it.";
     }
 
     /**
