@@ -13,12 +13,12 @@ ${ENCRYPTED:openbao/vault:v1:AbC...}  # ciphertext kept in the configuration, de
 
 Core supplies the references, the SPIs, masking in exports and a hardware-backed store for the credentials of the secrets add-on. Add-ons of a new `secrets` type store and encrypt the secrets. The first one is [OpenBao](https://openbao.org/), the open-source fork of HashiCorp Vault.
 
-Phase 1 is code complete. Phase 2, the OpenBao add-on, is built, and a test release with both phases passed on Linux with a virtual TPM and with a physical TPM. [Phasing](#phasing) lists the pull requests and the test results.
+Phase 1 is code complete. Phase 2, the OpenBao add-on, is built, and a test release with both phases passed on Linux with a physical TPM. [Phasing](#phasing) lists the pull requests and the test results.
 
 ## Rules
 
 1. **No plaintext secrets anywhere, no fallback.** Secret values exist in plaintext only in openHAB's memory at runtime. Nothing is stored, supplied or backed up in plaintext, including the credentials openHAB uses to reach the secrets store. A device PIN is the one exception: it unlocks a single hardware token and is useless without that token. On a host with a TPM and systemd, the TPM seals the PIN too, so no plaintext PIN file exists.
-1. **Hardware where it cannot be avoided.** Unattended startup needs a key that is never stored in plaintext. Only hardware can hold such a key: a TPM, a USB token, a secure element or a Secure Enclave. A host without one of these cannot use the secrets API.
+1. **Hardware where it cannot be avoided.** Unattended startup needs a key that is never stored in plaintext. Only hardware can hold such a key: a TPM, a USB token, a secure element or a Secure Enclave. A host without one of these cannot use the secrets API with a supported setup. SoftHSM2 can stand in for the hardware, but it is not supported, and [Platform support](#platform-support) explains what it does not protect.
 1. **Opt-in.** Existing configuration, including `${ENV:NAME}`, continues to work as before. A user who does not use the secrets API loses nothing.
 
 ## Related discussion
@@ -51,7 +51,7 @@ openHAB cannot be zero-knowledge: bindings must send the real password to the de
 | ------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | REST, YAML/DSL export, logs                       | Values are never returned or logged. Literal `password` values are masked in exports.                                                                                                                                                                                              |
 | `userdata`, ConfigAdmin, `$OPENHAB_CONF`, backups | Only references and ciphertext.                                                                                                                                                                                                                                                    |
-| Credentials for the secrets store                 | Sealed by hardware on the host, useless when copied.                                                                                                                                                                                                                               |
+| Credentials for the secrets store                 | Sealed by hardware on the host, useless when copied. With SoftHSM2, which is not supported, a copy of its token files and its PIN file opens them.                                                                                                                                 |
 | JVM memory, other bundles                         | **Not protected.** OSGi does not isolate bundles, and Java no longer has a Security Manager. Installed add-ons are trusted.                                                                                                                                                        |
 | Admin access                                      | **Not protected.** An admin can build a Thing or rule that sends a resolved secret anywhere.                                                                                                                                                                                       |
 | Theft of the whole device                         | **Not protected.** openHAB starts unattended, so a thief who takes the device with its TPM and disk can start it and read every secret. The same is true for a token together with its PIN. Binding to measured-boot PCRs stops only a different operating system or a moved disk. |
@@ -281,7 +281,9 @@ For a read-only provider, the page shows the names and says that the values are 
 | Podman with Quadlet           | as Docker                                                          | Open question 3                                                                                                                                                                       |
 | Windows                       | `cng`                                                              | Supported on Windows 11 with a TPM 2.0 only. openHAB runs as a Windows service, as `NT SERVICE\openHAB` or LocalSystem, because the key belongs to that account.                      |
 | macOS                         | `secure-enclave`                                                   | Later phase                                                                                                                                                                           |
-| No qualifying hardware        | none                                                               | The secrets API is unavailable.                                                                                                                                                       |
+| No qualifying hardware        | `pkcs11` with SoftHSM2, not supported                              | Works, but the keys and the PIN are files on disk. See below.                                                                                                                         |
+
+**SoftHSM2 when no supported hardware exists.** On a host without a TPM, a USB token, a secure element or a Secure Enclave, the `pkcs11` backend can use SoftHSM2, a software token. This setup can work, but it is not supported, and it does not meet rules 1 and 2. SoftHSM2 keeps its keys in files, and no hardware seals its PIN, so the PIN is a file too. Anyone who copies both, for example in a backup, can open every sealed value. Core cannot tell SoftHSM2 from a hardware token through PKCS#11 (section 3), so it cannot refuse it. Use SoftHSM2 only when no supported hardware is available, and keep its token directory and its PIN file out of backups.
 
 **Supported Windows versions.** The `cng` backend supports Windows 11 with a TPM 2.0, because that is the only configuration that we tested. Earlier Windows versions, Windows Server and TPM 1.2 are not tested and not supported. The backend can work on an untested version, but we do not treat a problem there as a bug. The backend refuses a TPM 1.2, because the Platform Crypto Provider cannot keep an ECDH key on it.
 
@@ -347,17 +349,15 @@ Phase 1 is a stack of small pull requests. Each one builds and passes its tests 
 
 The unit tests of B2, B3, B4 and B5 use software stand-ins for the TPM, the token and CNG. B5 also passed a manual test with a TPM 2.0 on Windows 11. The branches of the pull requests that are not open yet are on the fork `smitopher/openhab-core`, and the OpenBao add-on is on `smitopher/openhab-addons`.
 
-**Test release.** An openhab-distro build with phase 1 and the OpenBao add-on ran on Ubuntu 26.04 with systemd 259, in a Hyper-V VM with a virtual TPM, against an OpenBao 2.7.4 dev server. The platform backend was `systemd-creds`, and a small test binding checked the resolved values. That binding is not meant for a pull request. Every test passed:
+**Test release.** An openhab-distro build with phase 1 and the OpenBao add-on ran on Ubuntu 26.04 with systemd 259 and a physical TPM, an Intel firmware TPM (PTT) with Secure Boot off. It used an OpenBao 2.7.4 dev server. The platform backend was `systemd-creds`, and a small test binding checked the resolved values. That binding is not meant for a pull request. The alpha ran next to a production openHAB 5.3.0.M6 on the same host, and the production instance kept running, with the same process, through the whole run. 13 of the 14 tests ran, and all of them passed:
 
 - A `${SECRET:}` reference resolved, and a wrong value took the Thing offline. The status did not show the value.
 - A missing secret held the Thing with `NOT_FOUND`, and the Thing started about 2 seconds after the secret was added.
 - An `${ENCRYPTED:}` value decrypted, and the same ciphertext in another Thing failed with `DECRYPTION_FAILED`.
 - References in channel configuration resolved.
-- A handler that saved its resolved configuration kept the references, and no plaintext reached `userdata`.
+- A handler that saved its resolved configuration kept the references, and no plaintext reached `userdata`. This test needs a Thing that the UI creates, so it passed only in an earlier run without a physical TPM.
 - A sealed OpenBao held the Things with `UNAVAILABLE`, and they started again within about a minute after the unseal.
 - Without the credential, core logged that `CREDENTIALS_DIRECTORY` is not set, the add-on did not start, and references failed with `UNKNOWN_PROVIDER`. A credential that the host key also protects was refused, and references failed with `UNAVAILABLE`.
-
-A second run used a physical TPM: an Intel firmware TPM (PTT) with Secure Boot off, on the same Ubuntu and OpenBao versions. The alpha ran next to a production openHAB 5.3.0.M6 on the same host, and the production instance kept running, with the same process, through the whole run. 13 of the 14 tests ran, and all of them passed. The test of a handler that saves its configuration did not run, because it needs a Thing that the UI creates.
 
 B3 and B4 still need a run with a hardware token before their pull requests open. No run so far updated the kernel or the firmware between the sealing and the use of a credential.
 
@@ -462,3 +462,8 @@ Claude Opus 5.5 the bot
 **Revision 15:**
 
 - Added how to choose the Windows account for `cng`, with the owner of the sealed-value folder for `NT SERVICE\openHAB` and for LocalSystem (Platform support).
+
+**Revision 16:**
+
+- The test results name only the run on a physical TPM. The earlier run with a virtual TPM is no longer part of the record.
+- Added SoftHSM2 as a setup that can work on a host without supported hardware, but is not supported (Rules, Threat model and Platform support).
