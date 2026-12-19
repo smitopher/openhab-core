@@ -19,6 +19,7 @@ import java.nio.CharBuffer;
 import java.nio.charset.CharacterCodingException;
 import java.nio.charset.CodingErrorAction;
 import java.nio.charset.StandardCharsets;
+import java.nio.file.AccessDeniedException;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.attribute.PosixFileAttributeView;
@@ -139,7 +140,8 @@ final class Pkcs11Pin {
         if (permissions.contains(PosixFilePermission.OTHERS_READ)
                 || permissions.contains(PosixFilePermission.OTHERS_WRITE)) {
             throw new PlatformKeyException("Every user can read or change the PIN file '" + pinFile
-                    + "'. Remove the access for other users: run chmod 600, or set the file mode of the container secret to 0400 or 0440.");
+                    + "'. Remove the access for other users with chmod 600 or 640. Docker Compose mounts a file secret from the host and ignores its mode, so change the host file. "
+                    + "For a Docker Swarm or Kubernetes secret, set its mode to 0400 or 0440.");
         }
     }
 
@@ -164,6 +166,11 @@ final class Pkcs11Pin {
             try (InputStream in = Files.newInputStream(pinFile)) {
                 content = in.readNBytes(MAX_PIN_SIZE);
             }
+        } catch (AccessDeniedException e) {
+            // The message of AccessDeniedException is only the path, so it does not say why the read failed
+            throw new PlatformKeyException("The openHAB user cannot read the PIN file '" + pinFile
+                    + "'. Give the file to the openHAB user, or give its group read access and make the openHAB group its group.",
+                    e);
         } catch (IOException e) {
             throw new PlatformKeyException("Cannot read the PIN file '" + pinFile + "'", e);
         }
