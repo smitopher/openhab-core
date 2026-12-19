@@ -279,9 +279,11 @@ For a read-only provider, the page shows the names and says that the values are 
 | Raspberry Pi                  | TPM board with `systemd-creds`, or a USB token                     | Secure Boot PCR binding is not available                                                                                                                                              |
 | Docker, Kubernetes            | `pkcs11` with the token and its PIN file passed into the container | No TPM path until a native TPM backend exists. Compose `secrets:`, environment variables and Kubernetes Secrets do not qualify. Embedded OpenBao needs `IPC_LOCK` or `disable_mlock`. |
 | Podman with Quadlet           | as Docker                                                          | Open question 3                                                                                                                                                                       |
-| Windows                       | `cng`                                                              | Prototype tested on Windows 11 with a TPM 2.0. openHAB runs as a Windows service, as `NT SERVICE\openHAB` or LocalSystem, because the key belongs to that account.                    |
+| Windows                       | `cng`                                                              | Supported on Windows 11 with a TPM 2.0 only. openHAB runs as a Windows service, as `NT SERVICE\openHAB` or LocalSystem, because the key belongs to that account.                      |
 | macOS                         | `secure-enclave`                                                   | Later phase                                                                                                                                                                           |
 | No qualifying hardware        | none                                                               | The secrets API is unavailable.                                                                                                                                                       |
+
+**Supported Windows versions.** The `cng` backend supports Windows 11 with a TPM 2.0, because that is the only configuration that we tested. Earlier Windows versions, Windows Server and TPM 1.2 are not tested and not supported. The backend can work on an untested version, but we do not treat a problem there as a bug. The backend refuses a TPM 1.2, because the Platform Crypto Provider cannot keep an ECDH key on it.
 
 ## Compatibility and downstream impact
 
@@ -442,3 +444,7 @@ Claude Opus 5.5 the bot
 
 - Decided that `cng` uses a user key of the openHAB service account, with no PIN, and that openHAB runs as a Windows service for it (section 3 and Platform support).
 - `cng` reports a lost key and does not create a new one while sealed values exist.
+
+**Revision 14:**
+
+- Stated that `cng` supports only Windows 11 with a TPM 2.0, and that earlier Windows versions, Windows Server and TPM 1.2 are not tested and not supported (Platform support).
