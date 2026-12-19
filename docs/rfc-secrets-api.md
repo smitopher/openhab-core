@@ -431,3 +431,8 @@ Claude Opus 5.5 the bot
 **Revision 11:**
 
 - Added the results of a test release on a physical TPM, next to a production openHAB on the same host.
+
+**Revision 12:**
+
+- Added the results of the `cng` prototype, which passed on Windows 11 with a TPM 2.0 as `SYSTEM` and as `NT SERVICE\openHAB`.
+- Moved `cng` to phase 1, and added it to the pull request list as B5.
