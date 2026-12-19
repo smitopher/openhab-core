@@ -13,6 +13,7 @@
 package org.openhab.core.secrets.internal.platform;
 
 import static org.junit.jupiter.api.Assertions.*;
+import static org.junit.jupiter.api.Assumptions.assumeFalse;
 
 import java.io.IOException;
 import java.nio.ByteBuffer;
@@ -20,8 +21,10 @@ import java.nio.ByteOrder;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.nio.file.attribute.PosixFilePermission;
 import java.security.GeneralSecurityException;
 import java.util.List;
+import java.util.Set;
 
 import org.eclipse.jdt.annotation.NonNullByDefault;
 import org.eclipse.jdt.annotation.Nullable;
@@ -125,6 +128,29 @@ public class CngBackendTest {
         assertEquals(List.of(CngBackend.DEFAULT_KEY_NAME), provider.createdKeys);
         assertTrue(provider.closed);
         assertThrows(PlatformKeyException.class, () -> second.load(NAME));
+    }
+
+    @Test
+    @DisabledOnOs(OS.WINDOWS)
+    public void namesTheServiceAccountWhenTheDirectoryOfAnotherAccountIsUnreadable() throws Exception {
+        CngBackend first = availableBackend();
+        first.store(NAME, "s3cr3t".getBytes(StandardCharsets.UTF_8));
+        first.close();
+        provider.keys.clear();
+        Path directory = tempDir.resolve("platform");
+        Set<PosixFilePermission> permissions = Files.getPosixFilePermissions(directory);
+        Files.setPosixFilePermissions(directory, Set.of());
+        try {
+            assumeFalse(Files.isReadable(directory), "the test user can read every directory");
+
+            String reason = backend(null).getUnavailableReason();
+
+            assertNotNull(reason);
+            assertTrue(String.valueOf(reason).contains("cannot read the directory"), reason);
+            assertTrue(String.valueOf(reason).contains("Run the openHAB service as that account again"), reason);
+        } finally {
+            Files.setPosixFilePermissions(directory, permissions);
+        }
     }
 
     @Test

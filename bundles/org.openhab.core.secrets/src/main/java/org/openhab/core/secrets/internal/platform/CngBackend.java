@@ -13,6 +13,7 @@
 package org.openhab.core.secrets.internal.platform;
 
 import java.io.IOException;
+import java.nio.file.AccessDeniedException;
 import java.nio.file.Files;
 import java.nio.file.LinkOption;
 import java.nio.file.Path;
@@ -207,6 +208,11 @@ class CngBackend implements PlatformBackend {
         long count;
         try {
             count = PlatformFiles.countSealedValues(directory);
+        } catch (AccessDeniedException e) {
+            return "The CNG key '" + keyName + "' does not exist in the key store of the account that runs openHAB,"
+                    + " and that account cannot read the directory " + directory + ". Another account probably sealed"
+                    + " the values in it, because the key and the directory belong to the account that created them."
+                    + " Run the openHAB service as that account again, for example NT SERVICE\\openHAB.";
         } catch (IOException e) {
             return "Cannot read the directory " + directory + ": " + Pkcs11Backend.describe(e);
         }
