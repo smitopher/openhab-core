@@ -388,6 +388,8 @@ The unit tests of B2, B3, B4, B5 and B6 use software stand-ins for the TPM, the 
 
 B3 and B4 still need a run with a hardware token before their pull requests open. No run so far updated the kernel or the firmware between the sealing and the use of a credential.
 
+**Container images for the alpha.** Alpha images for Docker and Kubernetes go to the GitHub Container Registry of the fork, `ghcr.io/smitopher/`, and not to Docker Hub. The image names do not contain `openhab`, and each image has a label that marks it as an unofficial test build of unmerged code. So nobody can mistake an alpha image for the official `openhab/openhab` images. Run an alpha image next to a production openHAB, not in its place, and use test passwords only.
+
 ## Open questions
 
 1. **Device PINs.** Answered in Revision 7: `SunPKCS11` cannot use a YubiKey PIV or OpenSC token without a login, so `pkcs11` needs a PIN. A device PIN unlocks only its token, so rule 1 now permits it. openHAB reads it from a file.
@@ -512,3 +514,7 @@ Claude Opus 5.5 the bot
 - Added the results of a manual test of `pkcs11` with SoftHSM2 in WSL (Platform support).
 - Described the `CKA_DERIVE` attribute of the `pkcs11` key, the test value at every start and the readable ECDH result (section 3). The SoftHSM2 test showed the need for both.
 - Described the refusal of a PIN file that every user can read or change, and the Kubernetes file mode for a PIN file (section 3).
+
+**Revision 20:**
+
+- Alpha images for Docker and Kubernetes go to the GitHub Container Registry of the fork, not to Docker Hub, with names and labels that mark them as unofficial (Phasing).
