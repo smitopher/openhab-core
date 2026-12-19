@@ -1,0 +1,433 @@
+# [RFC] Secrets API
+
+> **AI-drafted:** Claude wrote this RFC from my decisions, and I reviewed it. Skip it if you prefer not to read AI-drafted text. The short version: secret storage and encryption move to add-ons of a new `secrets` type, with OpenBao first, and openHAB stores no secret in plaintext.
+
+## Summary
+
+Configuration refers to a secret and does not contain the secret itself:
+
+```text
+${SECRET:livingroom}                  # value held by a secrets add-on
+${ENCRYPTED:openbao/vault:v1:AbC...}  # ciphertext kept in the configuration, decrypted by a secrets add-on
+```
+
+Core supplies the references, the SPIs, masking in exports and a hardware-backed store for the credentials of the secrets add-on. Add-ons of a new `secrets` type store and encrypt the secrets. The first one is [OpenBao](https://openbao.org/), the open-source fork of HashiCorp Vault.
+
+Phase 1 is code complete. Phase 2, the OpenBao add-on, is built, and a test release with both phases passed on Linux with a virtual TPM and with a physical TPM. [Phasing](#phasing) lists the pull requests and the test results.
+
+## Rules
+
+1. **No plaintext secrets anywhere, no fallback.** Secret values exist in plaintext only in openHAB's memory at runtime. Nothing is stored, supplied or backed up in plaintext, including the credentials openHAB uses to reach the secrets store. A device PIN is the one exception: it unlocks a single hardware token and is useless without that token. On a host with a TPM and systemd, the TPM seals the PIN too, so no plaintext PIN file exists.
+1. **Hardware where it cannot be avoided.** Unattended startup needs a key that is never stored in plaintext. Only hardware can hold such a key: a TPM, a USB token, a secure element or a Secure Enclave. A host without one of these cannot use the secrets API.
+1. **Opt-in.** Existing configuration, including `${ENV:NAME}`, continues to work as before. A user who does not use the secrets API loses nothing.
+
+## Related discussion
+
+- #5771 (closed): keep `Configuration` raw for storage, REST and UI, and resolve it into effective configuration only when the framework gives it to handlers. This RFC follows that.
+- #5753: secrets as `char[]`, and resolved values must stay contained. This RFC keeps both.
+- #3289: a central key store with per-bundle isolation. The per-add-on store in section 5 can serve that work.
+
+## Problem
+
+Links point to the code at `ce0833e2f`.
+
+| Area                         | Current behavior                                                                                                                                                                                                                                                                                                                                     |
+| ---------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Marking sensitive parameters | `context="password"` ([`ConfigDescriptionParameter`](https://github.com/openhab/openhab-core/blob/ce0833e2f8b7f680f0d8d8a4da622a05f7d7cba8/bundles/org.openhab.core.config.core/src/main/java/org/openhab/core/config/core/ConfigDescriptionParameter.java#L337)) is a UI hint only.                                                                 |
+| Persistence                  | Thing configuration is plaintext in `userdata/jsondb/` and its backups. Service configuration is plaintext in ConfigAdmin files.                                                                                                                                                                                                                     |
+| REST and export              | `GET /rest/things`, [`/rest/services/{id}/config`](https://github.com/openhab/openhab-core/blob/ce0833e2f8b7f680f0d8d8a4da622a05f7d7cba8/bundles/org.openhab.core.io.rest.core/src/main/java/org/openhab/core/io/rest/core/internal/service/ConfigurableServiceResource.java#L209), the YAML/DSL export and the Inbox return passwords in plaintext. |
+| Logs                         | `BaseThingHandler` warn logs print the full configuration ([L177](https://github.com/openhab/openhab-core/blob/ce0833e2f8b7f680f0d8d8a4da622a05f7d7cba8/bundles/org.openhab.core.thing/src/main/java/org/openhab/core/thing/binding/BaseThingHandler.java#L177), L591, L644).                                                                        |
+| Encryption                   | The OAuth2 [`SymmetricKeyCipher`](https://github.com/openhab/openhab-core/blob/ce0833e2f8b7f680f0d8d8a4da622a05f7d7cba8/bundles/org.openhab.core.auth.oauth2client/src/main/java/org/openhab/core/auth/oauth2client/internal/cipher/SymmetricKeyCipher.java#L54-L57) uses AES-128-CBC with its key in plaintext next to the data.                    |
+| External values              | [`ConfigUtil`](https://github.com/openhab/openhab-core/blob/ce0833e2f8b7f680f0d8d8a4da622a05f7d7cba8/bundles/org.openhab.core.config.core/src/main/java/org/openhab/core/config/core/ConfigUtil.java#L58) resolves `${ENV:NAME}` through a static hook, applied only by `BaseThingHandler`.                                                          |
+| Add-on secrets               | Each binding stores its own tokens, usually in plaintext `Storage`.                                                                                                                                                                                                                                                                                  |
+
+A backup, a pasted export, a debug log or a REST screenshot can leak credentials.
+
+## Threat model
+
+openHAB cannot be zero-knowledge: bindings must send the real password to the device. The guarantee is **secrets are write-only and never stored in plaintext**.
+
+| Leak path                                         | After this RFC                                                                                                                                                                                                                                                                     |
+| ------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| REST, YAML/DSL export, logs                       | Values are never returned or logged. Literal `password` values are masked in exports.                                                                                                                                                                                              |
+| `userdata`, ConfigAdmin, `$OPENHAB_CONF`, backups | Only references and ciphertext.                                                                                                                                                                                                                                                    |
+| Credentials for the secrets store                 | Sealed by hardware on the host, useless when copied.                                                                                                                                                                                                                               |
+| JVM memory, other bundles                         | **Not protected.** OSGi does not isolate bundles, and Java no longer has a Security Manager. Installed add-ons are trusted.                                                                                                                                                        |
+| Admin access                                      | **Not protected.** An admin can build a Thing or rule that sends a resolved secret anywhere.                                                                                                                                                                                       |
+| Theft of the whole device                         | **Not protected.** openHAB starts unattended, so a thief who takes the device with its TPM and disk can start it and read every secret. The same is true for a token together with its PIN. Binding to measured-boot PCRs stops only a different operating system or a moved disk. |
+
+**Steps that need a person.** Every start is unattended. Only two steps need a person, because automating them needs a stored secret:
+
+- **Enrollment.** The store must trust this host once. In external mode, a person or a CI job gives openHAB a single-use, response-wrapped token. In embedded mode, the first start creates the store.
+- **Recovery.** A cleared TPM, a failed board or a lost token means new hardware. The new hardware needs an offline recovery secret, such as the OpenBao recovery shares on paper or a second token.
+
+A person at every start is the only defense against theft of the whole device, and it prevents an unattended restart after a power failure. This RFC chooses unattended starts. A token with a touch policy other than `never` cannot start unattended.
+
+## Design
+
+### 1. References
+
+| Namespace                                   | Value                                      | Resolved by                                 |
+| ------------------------------------------- | ------------------------------------------ | ------------------------------------------- |
+| `${SECRET:name}`, `${SECRET:provider/name}` | Stored in the secrets store                | The default or named `SecretProvider`       |
+| `${ENCRYPTED:provider/ciphertext}`          | Ciphertext in the configuration itself     | The `EncryptionProvider` named in the value |
+| `${ENV:NAME}`                               | Unchanged, and not part of the secrets API | Process environment                         |
+
+- **Resolution.** `Configuration` stays raw everywhere: storage, REST, UI, file providers, export, Inbox. The framework creates effective configuration only when it gives configuration to Thing and channel handlers (`BaseThingHandler.getConfig()`), and in a later phase to module handlers, profiles and ConfigAdmin services. Resolved values never flow back into storage.
+- **Resolver SPI.** Each namespace (`ENV`, `SECRET`, `ENCRYPTED`) has a `VariableResolver` service in `org.openhab.core.config.core.variable`. A `ConfigurationResolver` service applies them. It resolves in one pass, so a resolved value is never resolved again. A reference to another namespace stays literal text. A failure has a reason code, such as `NOT_FOUND`, `UNAVAILABLE` or `MALFORMED`, and the message never contains a value.
+- **Framework resolution.** `ThingManagerImpl` resolves configuration and gives it to handlers through the default methods `ThingHandlerCallback.resolveConfiguration(Thing, Configuration)` and `resolveConfiguration(Channel, Configuration)`. Core has no static "resolve any secret" method, because such a method would bypass the scope in section 5 and has no Thing context for `${ENCRYPTED:}`. The static methods in `ConfigUtil` stay for `${ENV:}` only and become deprecated. A `${SECRET:}` or `${ENCRYPTED:}` reference makes them fail with `NO_RESOLVER`, so a handler that still calls them never gets the reference as a value.
+- **Validation.** A value that is entirely one reference gets only the required check. Type, pattern, range and option checks run on the resolved value. A value that contains a reference with other text is validated as text. `ConfigDescriptionValidator` gets a new method, `validateUnresolved(...)`, for this. The existing `validate(...)` keeps its strict checks, because it also validates resolved configuration.
+- **Unresolved references.** A reference fails when no secrets add-on is present, when the store is sealed or unreachable, or when the secret does not exist. A resolved value that fails validation also counts as a failure, and its message does not contain the value. The framework resolves the Thing and channel configuration before it initializes a handler or gives an updated Thing to a handler. If the resolution fails, the framework does not initialize the handler. The Thing stays `UNINITIALIZED` with `HANDLER_CONFIGURATION_PENDING`, and its status names the parameter, the reference and the reason. The framework tries again when a resolver reports a change, and after a delay that starts at 10 seconds and doubles up to 5 minutes. It does not retry a malformed reference. It never gives a placeholder to a handler. A Thing that already runs continues to run when its provider goes away.
+- **Configuration updates.** A user can save a configuration with a reference that cannot be resolved at that time. For a running Thing, `BaseThingHandler` saves the configuration and does not initialize the handler again. It gives the Thing to the framework through the new default method `ThingHandlerCallback.configurationUnresolvable(Thing)`, and the framework then holds the Thing as described above.
+- **`${ENV:}` compatibility.** A failed `${ENV:}` reference in a configuration without other kinds of references does not hold the Thing. The handler gets the reference as text, and openHAB logs a warning, as before. A resolved `${ENV:}` value is now normalized and validated like any other resolved value.
+- **Write-back.** When a handler saves a configuration, a parameter whose saved value holds a reference keeps the reference if the new value equals the resolved value. This covers a configuration that the handler built from `getConfig()`. It also covers `${ENV:}` values, which handlers wrote back before. Any other value replaces the reference, because a user who changes a reference to a literal value uses the same method.
+- **Channels.** `BaseThingHandler` gets `getChannelConfig(ChannelUID)` and `getChannelConfigAs(...)`, which return resolved channel configuration. `BaseThingHandler` caches the results for each channel and clears the cache when the Thing changes.
+- **Known gap.** Handlers that read `getThing().getConfiguration()` directly see the reference. `getConfig()` / `getConfigAs()` become the documented way to read effective configuration.
+- **Files.** References work the same in `.things` and YAML files. `${ENCRYPTED:…}` values are safe to commit to Git.
+
+### 2. Core SPIs
+
+```java
+public interface SecretProvider {
+    String getId();
+    Optional<char[]> get(String name) throws SecretProviderException;  // empty: not found; exception: unavailable
+    Collection<SecretInfo> list() throws SecretProviderException;       // metadata only
+    default boolean isWritable() { return false; }
+    default void put(String name, char[] value) throws SecretProviderException { throw new UnsupportedOperationException(); }
+    default void remove(String name) throws SecretProviderException { throw new UnsupportedOperationException(); }
+    default Optional<URI> getManagementUrl() { return Optional.empty(); }  // web UI of the store, for people
+}
+
+public interface EncryptionProvider {
+    String encrypt(char[] plaintext, String context) throws SecretProviderException;
+    char[] decrypt(String ciphertext, String context) throws SecretProviderException;
+}
+```
+
+- `EncryptionProvider` also has `getId()`. A failed decryption throws `DecryptionException`, a subclass of `SecretProviderException`.
+- `char[]` stays inside the SPI and is cleared after use. Handlers still receive `String` values, because `Configuration` holds strings.
+- The encryption context is `<Thing or channel UID>/<parameter name>`. A copied Thing gets a new UID, so its `${ENCRYPTED:}` values do not decrypt. Encrypt them again for the new Thing.
+- `SecretService` collects the providers through dynamic DS references and implements the `SECRET` and `ENCRYPTED` resolvers. It has no method that returns a secret by name.
+- A provider id matches `[a-z0-9][a-z0-9_-]*`. A second provider with the same id is refused.
+- A provider reports an outage as an exception, so `SecretService` never caches an outage as "missing".
+- Core ships **no** provider. `${SECRET:}` and `${ENCRYPTED:}` resolve only when a secrets add-on is present.
+
+**Several providers.** More than one secrets add-on can be present. A reference always names exactly one provider, and core never falls back to another:
+
+- `${SECRET:provider/name}` goes only to that provider. `${SECRET:name}` goes to the default provider. When one `SecretProvider` is present, it is the default. When several are present, an admin sets the default in the `SecretService` configuration. Until then, a reference without a provider fails with `NO_DEFAULT_PROVIDER`.
+- The first `/` in a `${SECRET:}` reference always ends the provider id. A name with a `/`, such as a nested OpenBao path, therefore needs the provider: `${SECRET:openbao/home/livingroom}`.
+- Core never asks a second provider when the first one has no value or is unavailable (rule 1). A missing secret or an outage at one provider must not resolve a value from another provider.
+- Core adds the provider id when it encrypts, so each `${ENCRYPTED:}` value names the provider that can decrypt it: `${ENCRYPTED:openbao/vault:v1:AbC...}`. A provider id cannot contain `/`, so the first `/` ends the id. Users never type the prefix, because REST, the console and the UI return the complete value.
+- `openhab:secrets reencrypt --from <id> --to <id>` moves values to another `EncryptionProvider`. It rewrites managed configuration, and for files it prints the new values.
+- REST and the UI name the provider for every write. The add-on `SecretStore` uses a configured default writable provider.
+- Each provider add-on seals its own credential under its own name. One TPM or token can hold the credentials of several add-ons.
+- A reference waits only for its own provider, so an outage at one provider does not stop Things that use another provider.
+
+### 3. Platform secure storage
+
+The secrets add-on needs a credential to reach its store. Core keeps it sealed by hardware:
+
+```java
+public interface PlatformSecureStorage {
+    String getBackendId();
+    boolean isWritable();
+    Optional<byte[]> load(String name) throws PlatformKeyException;
+    void store(String name, byte[] plaintext) throws PlatformKeyException;  // only if isWritable()
+}
+```
+
+Add-ons use this storage-style service and never see a backend. The backends are internal to core, so an add-on cannot register a weaker one. Core registers the service only when the configured backend is available. The bundle manifest declares the service, so an add-on that requires it still resolves while no backend is available.
+
+Core stores sealed blobs in `userdata/secrets/platform/`. The blobs are safe in backups and useless on another machine. Core permits only the backends that it can check:
+
+| Backend          | Hardware                         | Platform                   | Notes                                                                                                                                                                                                                                                                                                                                   |
+| ---------------- | -------------------------------- | -------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `systemd-creds`  | TPM                              | Linux packages, openHABian | `--with-key=tpm2` only. A credential that the host key also protects is refused. `openhab.service` loads it with `LoadCredentialEncrypted=`. Read-only, and root enrolls it.                                                                                                                                                            |
+| `pkcs11`         | YubiKey PIV, secure element, HSM | Any, including containers  | `SunPKCS11` from the JDK, no native code. EC keys only. The token needs a device PIN, sealed with `systemd-creds` on a host with a TPM and systemd, otherwise in a file (rule 1).                                                                                                                                                       |
+| `cng`            | TPM                              | Windows                    | An ECDH P-256 key in the Microsoft Platform Crypto Provider, which JNA reaches through `ncrypt.dll`. The account that runs openHAB creates the key and owns it. Core refuses the key if the provider does not report hardware or if the key can be exported. The prototype passed on a TPM 2.0 as `SYSTEM` and as `NT SERVICE\openHAB`. |
+| `secure-enclave` | Secure Enclave                   | macOS                      | Needs a signed helper with keychain entitlements. Later phase.                                                                                                                                                                                                                                                                          |
+
+Core does not permit these sources:
+
+- plain DPAPI and plain Keychain items, because no hardware protects them
+- the systemd-creds host key, because it is a file on disk
+- passphrases, and keys in files or environment variables, because they are plaintext
+- external helper scripts, because core cannot check what they do
+
+- `systemd-creds` reads `$CREDENTIALS_DIRECTORY/<name>`. The plaintext does not show the seal type, so the backend also reads the encrypted copy. Its header must show that only the TPM protects the key. systemd's own `/etc/credstore.encrypted` is readable only by root, so the encrypted copies go in `/etc/credstore.openhab` by default. Root owns that directory, and the openhab user can read it. The unit names the path: `LoadCredentialEncrypted=<name>:/etc/credstore.openhab/<name>`.
+- A credential bound to boot measurements (PCRs) breaks when they change. The default, PCR 7, changes when the Secure Boot keys or the revocation list change, and a PCR that measures the kernel changes with every kernel update. A signed PCR policy (`systemd-creds encrypt --tpm2-public-key=`) survives updates, and the backend accepts its seal types. Keep the signing key offline or in hardware, because a signing key on disk lets anyone sign a policy for a changed system.
+- `pkcs11` uses envelope encryption with an EC key on the token. Each value gets a new ephemeral EC key. ECDH with the token key runs on the token, and HKDF-SHA256 turns the result into an AES-256-GCM key. The associated data binds each blob to its header and its name, and the format has a version. The backend does not support RSA keys, because `SunPKCS11` in Java 21 has no RSA-OAEP.
+- `SunPKCS11` logs in to the token before it uses a private key, and YubiKey PIV and OpenSC tokens always require that login. So `pkcs11` needs a PIN. On a host with a TPM and systemd, the PIN is a `systemd-creds` credential, named in the `pkcs11PinCredential` setting. The backend reads it with the same TPM-only check as any other credential, and it refuses a PIN file on such a host. It finds the TPM in `/sys/class/tpm` and in `/dev`, because service hardening such as `PrivateDevices=yes` hides only the device nodes. It finds systemd through `/run/systemd/system`, the same test as `sd_booted()`. All other hosts use a PIN file that only the openhab user can read. Examples are a Raspberry Pi without a TPM board, and a container without systemd, which sees the TPM of its host but cannot seal with it. The backend logs in once at each start and after each configuration change. It never retries a refused PIN, because each failed login uses one PIN attempt. After the token is removed, the backend recovers only when openHAB restarts or the configuration changes.
+- These checks catch configuration mistakes. They are not proof: core cannot tell a software token such as SoftHSM from hardware through PKCS#11.
+
+The preferred credential is a **TLS client certificate** whose private key never leaves the hardware (`pkcs11`). Then no bearer token exists anywhere. `PlatformSecureStorage` only seals and unseals values, so an add-on cannot use a key on the token for TLS yet. That needs a later core API. Until then, the credential is a token, for example an OpenBao AppRole `secret_id`, and core seals it with one of the backends above.
+
+If no backend is available, the secrets add-on does not start. The rest of openHAB is unaffected.
+
+### 4. `secrets` add-on type and the OpenBao add-on
+
+Core adds a `secrets` add-on type. Secrets add-ons live in openhab-addons as `org.openhab.secrets.<name>`.
+
+A secrets add-on registers a `SecretProvider`, an `EncryptionProvider`, or both. One type keeps one connection, one credential and one store entry for an add-on that does both. A store such as Bitwarden Secrets Manager registers only a `SecretProvider`, and a local encryptor registers only an `EncryptionProvider`. `/rest/secrets/status` shows which providers each add-on registers. The OpenBao add-on registers both in its first release.
+
+The OpenBao add-on:
+
+- **`${SECRET:}`** reads and writes OpenBao's KV v2 engine. A KV secret holds named fields. A reference selects one after `#`, as in `${SECRET:openbao/home/router#password}`, and without `#` the add-on reads the field `value`. The add-on parses `#` itself, so core needs no rule for fields.
+- **`${ENCRYPTED:}`** uses OpenBao's Transit engine. The key never leaves OpenBao. The add-on derives the key from a context of Thing UID and parameter name, so ciphertext copied to another setting does not decrypt. Key rotation and `rewrap` re-encrypt the values and never expose the plaintext.
+- **Encrypt-only policy.** A user or CI job can produce `${ENCRYPTED:}` values for files but cannot decrypt anything. Only openHAB's identity can decrypt.
+- **Authentication.** The first release uses AppRole. The `role_id` is in the add-on settings, and the platform secure storage seals the `secret_id`. TLS certificate auth follows when core can give TLS a key in hardware (section 3).
+  - With a writable backend (`pkcs11`), an admin gives openHAB a single-use, response-wrapped `secret_id` with a short lifetime. The add-on unwraps it, seals the `secret_id`, removes the wrapping token from its settings and revokes the token of its test login.
+  - With the read-only `systemd-creds` backend, root seals the `secret_id` as the credential `org.openhab.secrets.openbao`, and a wrapping token is refused.
+- **Private settings.** Declarative Services copies the configuration of a component into its service properties, which every bundle and the Karaf console can read. The add-on settings can hold a wrapping token, so the add-on registers its providers itself, without service properties. Every secrets add-on must keep its settings out of its service properties.
+- **Transport.** The add-on requires `https`, except for a loopback address such as a local dev server. It never sends a request to a loopback address through a system proxy.
+- **External mode.** It connects to an OpenBao server the user runs. The add-on uses only the API OpenBao shares with HashiCorp Vault, so Vault may also work. That is not a promise.
+- **Embedded mode** (proposed). The add-on runs `bao server` itself, the way the Matter binding runs matter.js:
+  - It uses a system-installed `bao`, or downloads a pinned release and verifies its checksum and signature.
+  - It listens only on localhost or a Unix socket. Raft storage lives in `userdata/openbao`, encrypted by OpenBao.
+  - **First start:** the add-on initializes OpenBao. It seals the unseal key with the platform secure storage, shows the recovery key shares once for offline storage, and revokes the root token.
+  - **Every start:** the add-on unseals the key with the hardware and unseals OpenBao, unattended.
+  - **New host:** restore `userdata`, unseal once with the recovery shares, and the key is re-sealed with the new hardware.
+
+#### Why OpenBao
+
+**History.** In August 2023, HashiCorp moved Vault and its other products from the Mozilla Public License 2.0 to the Business Source License 1.1. The BSL is not an open-source license. The community forked the last MPL-licensed Vault release as OpenBao, which started under the Linux Foundation in late 2023. IBM bought HashiCorp in early 2025. OpenBao moved to the OpenSSF as a Sandbox project in 2025. A Technical Steering Committee of member companies runs the project, for example ControlPlane, SAP, Adfinis, Wallix, IOTech and GitLab. OpenBao released version 2.6 in August 2026.
+
+**Reasons for the choice:**
+
+- **License and governance.** OpenBao uses MPL 2.0, and several companies share control under a foundation. A one-company license change, like the change to Vault, is unlikely.
+- **Self-hosted and offline.** OpenBao is a single binary with built-in Raft storage. It runs on a Raspberry Pi and needs no cloud account or internet access.
+- **Both providers in one product.** The KV v2 engine serves `${SECRET:}`, and the Transit engine serves `${ENCRYPTED:}`. Transit policies can permit encryption and refuse decryption.
+- **No bearer token.** TLS certificate authentication works with a private key that stays in hardware, which satisfies rule 1. The add-on can use it when core supports it (section 3).
+- **Scope for each add-on.** Policies give each add-on its own path, and the audit log records each access. Namespaces are free in OpenBao, but HashiCorp Vault keeps them in its Enterprise edition.
+- **Compatibility.** The add-on uses only the API that OpenBao shares with HashiCorp Vault.
+
+**Limits.** OpenBao is at the OpenSSF Sandbox stage, which is the earliest stage. OpenBao must also unseal itself, and unattended unsealing needs hardware, the same as openHAB.
+
+### 5. Scope for each add-on
+
+- Add-ons have no "get any secret by name" API. The framework resolves a reference only for the handler of the Thing that contains it.
+- Bindings that keep their own credentials, such as OAuth tokens or pairing keys, get a `SecretStore` through a DS service factory (`ServiceScope.BUNDLE`). Its namespace is the bundle symbolic name. `OAuthStoreHandlerImpl` migrates to it.
+- The OpenBao add-on gives each bundle its own child token and policy (`openhab/addons/<bsn>/*`). OpenBao's audit log records which add-on accessed what.
+- This applies to every bundle, including JARs dropped into `addons/`, so add-on development works as before.
+- This prevents accidental access. It does not stop a malicious add-on, which can use reflection to reach core's credentials.
+
+### 6. REST, export and UI
+
+| Method   | Path                                     | Behavior                                                                                                                         |
+| -------- | ---------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------- |
+| `GET`    | `/rest/secrets`                          | Metadata from all providers. No values.                                                                                          |
+| `GET`    | `/rest/secrets/status`                   | Providers, their capabilities and management URLs, the default provider, the platform backend, and the sealed or unsealed state. |
+| `PUT`    | `/rest/secrets/{provider}/{name}`        | Creates or replaces a value.                                                                                                     |
+| `DELETE` | `/rest/secrets/{provider}/{name}`        | Deletes a value.                                                                                                                 |
+| `POST`   | `/rest/secrets/{provider}/encrypt`       | Returns a complete `${ENCRYPTED:}` value, with the provider id, for a given context.                                             |
+| `POST`   | `/rest/secrets/{provider}/{name}/verify` | Compares a given value with the stored value. Returns only a match result.                                                       |
+| `GET`    | `/rest/secrets/{name}/usages`            | Things and services that refer to the secret.                                                                                    |
+
+- No endpoint returns a value.
+- Core does not mask the Thing and service endpoints. Admin access is equivalent to code execution, and the stored configuration holds only references and ciphertext.
+- The YAML/DSL export masks literal `password` values. The export keeps references and ciphertext as they are.
+- When a user saves a `password` parameter in the UI, the UI can store the value as `${ENCRYPTED:}` or as a new `${SECRET:}`.
+- Warn logs about rejected configuration print only parameter names.
+- Validation messages show `******` instead of the rejected value for `password` parameters. Validation messages reach logs, the Thing status and REST responses.
+- Console: `openhab:secrets status`, `list`, `set <name>` (reads from stdin), `remove <name>`, `encrypt <provider> <context>`, `reencrypt --from <id> --to <id>`.
+
+### 7. Managing secrets
+
+A user manages secrets in the Main UI. The user does not need the web UI of the secrets store, which takes time to learn. A new provider gets the same Main UI page with no UI work.
+
+**One page for every provider.** Core and the Main UI implement the management page once:
+
+- The page lists secret names from all providers, with the provider, the time of the last change and the Things that use each secret.
+- A user adds, replaces and deletes values in write-only fields.
+- The page shows only the actions that a provider supports. The capabilities come from `/rest/secrets/status`.
+- A provider declares its settings, such as the server address, in the config description XML of its add-on. The Main UI already shows settings pages for add-ons.
+
+A provider implements only the SPI in section 2. Most stores fit it:
+
+| Provider                  | List | Write and delete | Management URL      |
+| ------------------------- | ---- | ---------------- | ------------------- |
+| OpenBao                   | yes  | yes              | OpenBao web UI      |
+| Bitwarden Secrets Manager | yes  | yes              | Bitwarden web vault |
+| Docker or Kubernetes      | yes  | no               | none                |
+| 1Password Connect         | yes  | yes              | 1Password           |
+
+For a read-only provider, the page shows the names and says that the values are managed outside openHAB.
+
+**No value is shown.** openHAB's identity can read every secret, because the provider must resolve references. A "show value" action would let every openHAB admin session read all secrets, including a stolen API token or a session taken over through a cross-site scripting bug. The hardware-sealed credentials (rule 2) then protect nothing. So core has no endpoint that returns a value, for any provider. A provider cannot add one, because the Main UI uses only core's endpoints.
+
+**Verify instead of show.** Most users who want to see a value only want to know whether it is the right one. **Verify** answers this:
+
+- The user enters a value. Core reads the secret through the provider and compares the two values in constant time. Core returns only "matches" or "does not match", and clears both values from memory.
+- Verify works with every provider, with no provider code.
+- Core limits Verify to a few attempts per minute for each secret, so Verify cannot be used to guess a value.
+- Verify applies to `${SECRET:}` values. A `${ENCRYPTED:}` value is bound to its Thing and parameter, so a user replaces it instead.
+
+**The store's own web UI is a separate tool.** A user who must see a value opens the web UI of the secrets store:
+
+- A provider can supply a management URL. The Main UI then shows a plain link, such as "Open in OpenBao".
+- openHAB does not proxy or embed that UI. A proxy would make openHAB a path into the store, and would mix the logins of openHAB and the store.
+- The user signs in to the store as a person, with a policy for people, for example by user name and password or OIDC in OpenBao. openHAB's own credentials stay sealed in hardware, and no user ever receives them. The audit log of the store records who read which value.
+- The documentation of each provider add-on says where openHAB keeps its secrets, for example `kv/openhab/<name>` in OpenBao. The user then needs only one page of the store's UI.
+- In embedded mode, the OpenBao web UI is off by default (`ui = false`). A user can turn it on.
+
+## Platform support
+
+| Installation                  | Path                                                               | Limits                                                                                                                                                                                |
+| ----------------------------- | ------------------------------------------------------------------ | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| openHABian, Debian/RPM on x86 | `systemd-creds` with the firmware TPM, or `pkcs11`                 | none                                                                                                                                                                                  |
+| Raspberry Pi                  | TPM board with `systemd-creds`, or a USB token                     | Secure Boot PCR binding is not available                                                                                                                                              |
+| Docker, Kubernetes            | `pkcs11` with the token and its PIN file passed into the container | No TPM path until a native TPM backend exists. Compose `secrets:`, environment variables and Kubernetes Secrets do not qualify. Embedded OpenBao needs `IPC_LOCK` or `disable_mlock`. |
+| Podman with Quadlet           | as Docker                                                          | Open question 3                                                                                                                                                                       |
+| Windows                       | `cng`                                                              | Prototype tested on Windows 11 with a TPM 2.0. The key belongs to the account that runs openHAB, so a different account cannot open the sealed values.                                |
+| macOS                         | `secure-enclave`                                                   | Later phase                                                                                                                                                                           |
+| No qualifying hardware        | none                                                               | The secrets API is unavailable.                                                                                                                                                       |
+
+## Compatibility and downstream impact
+
+- **Existing installations:** unchanged. Adopting the API is opt-in.
+- **openhab-core:** four add-on type lists come from `AddonType.DEFAULT_TYPES` after C1. C2 adds the `secrets` type to `addon-1.0.0.xsd`, `EclipseAddonService`, `KarafAddonService`, `ConfigDescriptionI18nUtil` and the i18n Maven plugin.
+- **REST clients:** validation errors for `password` parameters show `******` instead of the rejected value.
+- **openhab-addons:**
+  - a `secrets` category in the build and the docs, and the OpenBao add-on
+  - Bindings that use `getConfig()` need no change. Add-ons that implement `ThingHandlerCallback` themselves compile unchanged, because the new methods have default implementations.
+  - The tests of 23 add-ons pass against phase 1 up to A5. These add-ons implement `ThingHandlerCallback`, verify the calls on it, or call the deprecated `ConfigUtil` methods.
+  - Two add-ons get a deprecation warning: CalDAV and OpenTelemetry. CalDAV resolves the configuration of a calendar Thing itself, so a `${SECRET:}` reference there fails with `NO_RESOLVER` until CalDAV uses framework resolution.
+- **openhab-webui:**
+  - the `secrets` type in the add-on store
+  - a secret picker and an "encrypt" action for `password` parameters
+  - a secrets status page
+- **openhab-distro:** a `secrets=` key in `addons.cfg`, and Karaf features named `openhab-secrets-<name>`.
+- **openhab-linuxpkg, openHABian:** an optional `LoadCredentialEncrypted=` drop-in for `openhab.service`, and the `/etc/credstore.openhab` directory.
+- **openhab-docker:** document passing a token and its PIN file into the container.
+- **Version compatibility:** older cores reject an add-on with `type="secrets"`.
+
+## Phasing
+
+| Phase | Scope                                                                                                                                                                                                                                                      |
+| ----- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| 1     | `VariableResolver`, `SecretProvider`, `EncryptionProvider` and `SecretService`. `PlatformSecureStorage` with `systemd-creds`, `pkcs11` and `cng`. The `secrets` add-on type. Resolution for Thing and channel configuration. Validation and logging fixes. |
+| 2     | OpenBao add-on, external mode, KV and Transit.                                                                                                                                                                                                             |
+| 3     | `/rest/secrets`, export masking, console commands, `SecretStore` and per-add-on scoping, OAuth migration.                                                                                                                                                  |
+| 4     | Embedded OpenBao and resolution for module handlers, profiles and services.                                                                                                                                                                                |
+| 5     | Web UI, documentation and `secure-enclave`.                                                                                                                                                                                                                |
+
+Phase 1 is a stack of small pull requests. Each one builds and passes its tests on its own. A pull request opens only after the one it depends on has a review. "Done" means that the change and its tests are complete, but the pull request is not open yet.
+
+| PR | Change                                                         | Depends on | Status                          |
+| -- | -------------------------------------------------------------- | ---------- | ------------------------------- |
+| A1 | Keep configuration values out of logs and the Thing status     | –          | Merged, #6065                   |
+| A2 | Add the `VariableResolver` SPI to config.core                  | –          | In review, #6064                |
+| C1 | Derive the add-on type lists from `AddonType`                  | –          | In review, #6067                |
+| A3 | Skip value checks for whole-value references                   | A2         | Done, opens after A2            |
+| A4 | Resolve effective configuration in `ThingHandlerCallback`      | A2         | Done, opens after A2            |
+| A5 | Use framework resolution in `BaseThingHandler`                 | A3, A4     | Done, opens after A3 and A4     |
+| A6 | Hold Things until their references resolve                     | A5         | Done, opens after A5            |
+| A7 | Keep references when handlers save configuration               | A5         | Done, opens after A5            |
+| A8 | Add channel configuration helpers                              | A5         | Done, opens after A5            |
+| B1 | Add the `org.openhab.core.secrets` bundle with `SecretService` | A2         | Done, opens after A2            |
+| B2 | Add platform secure storage with `systemd-creds`               | B1         | Done, opens after B1            |
+| B3 | Add the `pkcs11` backend                                       | B2         | Done, opens after B2            |
+| C2 | Add the `secrets` add-on type                                  | C1         | Done, opens after C1            |
+| B4 | Read the `pkcs11` PIN from a TPM-sealed credential             | B3         | Done, opens after B3            |
+| B5 | Add the `cng` backend for Windows                              | B4         | Done, opens after B4            |
+| O1 | Add the OpenBao add-on, in openhab-addons                      | B1, B2, C2 | Done, opens after B1, B2 and C2 |
+
+The unit tests of B2, B3, B4 and B5 use software stand-ins for the TPM, the token and CNG. B5 also passed a manual test with a TPM 2.0 on Windows 11. The branches of the pull requests that are not open yet are on the fork `smitopher/openhab-core`, and the OpenBao add-on is on `smitopher/openhab-addons`.
+
+**Test release.** An openhab-distro build with phase 1 and the OpenBao add-on ran on Ubuntu 26.04 with systemd 259, in a Hyper-V VM with a virtual TPM, against an OpenBao 2.7.4 dev server. The platform backend was `systemd-creds`, and a small test binding checked the resolved values. That binding is not meant for a pull request. Every test passed:
+
+- A `${SECRET:}` reference resolved, and a wrong value took the Thing offline. The status did not show the value.
+- A missing secret held the Thing with `NOT_FOUND`, and the Thing started about 2 seconds after the secret was added.
+- An `${ENCRYPTED:}` value decrypted, and the same ciphertext in another Thing failed with `DECRYPTION_FAILED`.
+- References in channel configuration resolved.
+- A handler that saved its resolved configuration kept the references, and no plaintext reached `userdata`.
+- A sealed OpenBao held the Things with `UNAVAILABLE`, and they started again within about a minute after the unseal.
+- Without the credential, core logged that `CREDENTIALS_DIRECTORY` is not set, the add-on did not start, and references failed with `UNKNOWN_PROVIDER`. A credential that the host key also protects was refused, and references failed with `UNAVAILABLE`.
+
+A second run used a physical TPM: an Intel firmware TPM (PTT) with Secure Boot off, on the same Ubuntu and OpenBao versions. The alpha ran next to a production openHAB 5.3.0.M6 on the same host, and the production instance kept running, with the same process, through the whole run. 13 of the 14 tests ran, and all of them passed. The test of a handler that saves its configuration did not run, because it needs a Thing that the UI creates.
+
+B3 and B4 still need a run with a hardware token before their pull requests open. No run so far updated the kernel or the firmware between the sealing and the use of a credential.
+
+## Open questions
+
+1. **Device PINs.** Answered in Revision 7: `SunPKCS11` cannot use a YubiKey PIV or OpenSC token without a login, so `pkcs11` needs a PIN. A device PIN unlocks only its token, so rule 1 now permits it. openHAB reads it from a file.
+1. **TPM in containers.** Is a native TPM backend (JNA to `libtss2-esys`) worth building so containers can use a TPM?
+1. **Podman Quadlet.** systemd can decrypt a credential into the unit's RAM-only directory and mount it into the container. Does that count as plaintext outside openHAB?
+1. **OpenBao's own unseal in external mode.** Does rule 1 cover it, or is it the operator's responsibility?
+1. **Embedded OpenBao.** Is openHAB willing to download, supervise and patch a security-critical binary?
+1. **The JWT signing key.** `userdata/secrets/` already holds the REST API's JWT signing key in plaintext. Should a later change move it into platform secure storage?
+1. **Fields in a secret.** Answered in Revision 10 for OpenBao: the add-on reads the field after `#`, or the field `value` without `#` (section 4). Core has no rule for fields, so each provider defines its own. Other stores, such as 1Password, also keep several fields in one item.
+1. **Leased secrets.** OpenBao's Databases, LDAP, RabbitMQ and Kubernetes engines create credentials that expire, and OpenBao renews or rotates them. A Thing configuration holds a fixed value. These engines need lease renewal and a way to give the new value to the handler. For example, the framework could initialize the Thing again. Is this worth a later phase? Phase 2 covers only KV and Transit.
+
+**Revision 1:** added file-based installations, limited masking to exports, and listed admin access as not protected.
+
+**Revision 2:** removed plaintext from all sources, and added `ENC[…]` values for files and the environment.
+
+**Revision 3:**
+
+- Moved secret storage and encryption to add-ons of a new `secrets` type, with OpenBao first.
+- Core keeps references, SPIs and hardware-backed platform secure storage for the credentials of the add-ons.
+- Added `${ENCRYPTED:}` (OpenBao Transit), and a "Why OpenBao" part with the history of the project and the reasons for the choice.
+- Defined several providers: a default `SecretProvider`, no fallback between providers, and `${ENCRYPTED:}` values that name their provider.
+- Removed the managed store, master key, recovery code, `file` and `env` providers, `ENC[…]`, and the DPAPI, Keychain, passphrase and KMS key sources.
+- Made hardware a requirement.
+- Applied the scope for each add-on to all bundles, with no install restrictions.
+
+**Revision 4:**
+
+- Started phase 1, and listed its pull requests.
+- The framework resolves references through `ThingHandlerCallback`, and `ConfigUtil` keeps only `${ENV:}`.
+- Defined failure reasons, the retry rules for unresolved references, the write-back rule and channel helpers.
+- Added `EncryptionProvider.getId()`, `DecryptionException`, the encryption context format, provider id rules and the rule for `/` in names.
+- Replaced `PlatformKeyProtector` with the storage-style `PlatformSecureStorage`. Backends stay internal, and blobs go to `userdata/secrets/platform/`.
+- Described the `pkcs11` envelope format and the limits of the hardware checks.
+- Masked `password` values in validation messages.
+- Answered open question 6: the SPI goes into config.core, and the secrets services go into a new `org.openhab.core.secrets` bundle. Added a question about the JWT signing key.
+
+**Revision 5:**
+
+- Added section 7, "Managing secrets": one Main UI page for every provider, Verify, which replaces a "show value" action, and the store's own web UI as a separate tool with its own login.
+- Added `SecretProvider.getManagementUrl()` and the `verify` endpoint.
+- Added open questions about fields in a secret and about leased secrets.
+
+**Revision 6:**
+
+- Matched section 1 to the phase 1 code. It names the new `ThingHandlerCallback` and `ConfigDescriptionValidator` methods.
+- Changed the write-back rule. A reference stays when a handler writes back its resolved value, and any other value replaces it. Revision 4 refused other values, but that also refused a user who changes a reference to a literal value.
+- Added two cases that hold a Thing: a resolved value that fails validation, and a configuration update of a running Thing.
+- Kept the old behavior for a failed `${ENV:}` reference.
+- Added the status of each pull request, and the add-on test results.
+
+**Revision 7:**
+
+- Permitted a device PIN for `pkcs11` (rule 1 and open question 1). `SunPKCS11` always logs in to YubiKey PIV and OpenSC tokens, so a PIN-less token cannot work.
+- Limited `pkcs11` to EC keys, and described its ECDH envelope and its login rules.
+- Refused `systemd-creds` credentials that the host key also protects, and moved the encrypted copies to `/etc/credstore.openhab`.
+- Marked B1, B2, B3 and C2 as done.
+
+**Revision 8:**
+
+- On a host with a TPM, the `pkcs11` PIN is a TPM-sealed `systemd-creds` credential, so no plaintext PIN file exists there (rule 1, section 3, and the new pull request B4).
+- Added theft of the whole device to the threat model, and listed the two steps that need a person: enrollment and recovery.
+- Described signed PCR policies, which let `systemd-creds` credentials survive Secure Boot and kernel updates.
+
+**Revision 9:**
+
+- Limited the refusal of a `pkcs11` PIN file to hosts with a TPM and systemd, because a container without systemd cannot seal the PIN (rule 1 and section 3).
+- Described how the backend finds the TPM and systemd, and named the `pkcs11PinCredential` setting.
+- Marked B4 as done.
+
+Claude Opus 5.5 the bot
+
+**Revision 10:**
+
+- Answered open question 7 for OpenBao: `#` selects a field, and the field `value` is the default.
+- The first OpenBao release uses AppRole. TLS certificate auth waits for a core API that lets TLS use a key in hardware (sections 3 and 4).
+- Described enrollment with a wrapping token, and with a `secret_id` that root seals for `systemd-creds`.
+- Secrets add-ons keep their settings out of their service properties, because Declarative Services publishes them there.
+- The bundle manifest declares `PlatformSecureStorage`, so add-ons that require it resolve.
+- Added the OpenBao add-on to the pull request list, and the results of the first test release, which ran with a virtual TPM.
+
+**Revision 11:**
+
+- Added the results of a test release on a physical TPM, next to a production openHAB on the same host.
