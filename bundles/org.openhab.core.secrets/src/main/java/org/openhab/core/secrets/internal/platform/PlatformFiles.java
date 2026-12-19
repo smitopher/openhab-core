@@ -22,11 +22,19 @@ import java.nio.file.LinkOption;
 import java.nio.file.Path;
 import java.nio.file.StandardCopyOption;
 import java.nio.file.StandardOpenOption;
+import java.nio.file.attribute.AclEntry;
+import java.nio.file.attribute.AclEntryFlag;
+import java.nio.file.attribute.AclEntryPermission;
+import java.nio.file.attribute.AclEntryType;
+import java.nio.file.attribute.AclFileAttributeView;
 import java.nio.file.attribute.BasicFileAttributes;
 import java.nio.file.attribute.FileAttribute;
 import java.nio.file.attribute.PosixFilePermission;
 import java.nio.file.attribute.PosixFilePermissions;
+import java.nio.file.attribute.UserPrincipal;
 import java.util.Arrays;
+import java.util.EnumSet;
+import java.util.List;
 import java.util.Set;
 import java.util.regex.Pattern;
 import java.util.stream.Stream;
@@ -114,7 +122,9 @@ final class PlatformFiles {
      * partial blob.
      */
     static void write(Path directory, String name, byte[] blob) throws PlatformKeyException {
-        boolean posix = FileSystems.getDefault().supportedFileAttributeViews().contains("posix");
+        Set<String> views = FileSystems.getDefault().supportedFileAttributeViews();
+        boolean posix = views.contains("posix");
+        boolean acl = !posix && views.contains("acl");
         Path temporary = null;
         try {
             if (posix) {
@@ -131,6 +141,15 @@ final class PlatformFiles {
                             PosixFilePermissions.asFileAttribute(PosixFilePermissions.fromString("rw-------")) }
                     : new FileAttribute<?>[0];
             temporary = Files.createTempFile(directory, ".", ".tmp", attributes);
+            if (acl) {
+                // The new, empty file has the default owner of the account that runs openHAB. The directory can have
+                // another owner, for example after a restore from a backup. For an elevated administrator, Windows
+                // makes the Administrators group the default owner.
+                UserPrincipal owner = Files.getOwner(temporary);
+                restrictToOwner(directory, owner);
+                restrictToOwner(temporary, owner);
+                restrictExistingFiles(directory, owner);
+            }
             try (FileChannel channel = FileChannel.open(temporary, StandardOpenOption.WRITE)) {
                 ByteBuffer buffer = ByteBuffer.wrap(blob);
                 while (buffer.hasRemaining()) {
@@ -160,6 +179,39 @@ final class PlatformFiles {
      * Forces the rename to disk. Linux supports this, but some platforms cannot open a directory, and then the rename
      * reaches the disk with the next file system sync.
      */
+    /**
+     * Replaces the access control list of a file or directory on Windows with one entry that gives the owner full
+     * access, like the POSIX permissions <code>rwx------</code>. A directory passes the entry to the files and
+     * directories that are created in it. Windows does not apply the new list to files that already exist in a
+     * directory.
+     */
+    static void restrictToOwner(Path path, UserPrincipal owner) throws IOException {
+        if (!Files.getFileStore(path).supportsFileAttributeView(AclFileAttributeView.class)) {
+            throw new IOException("'" + path + "' has no access control list");
+        }
+        AclFileAttributeView view = Files.getFileAttributeView(path, AclFileAttributeView.class,
+                LinkOption.NOFOLLOW_LINKS);
+        AclEntry.Builder entry = AclEntry.newBuilder().setType(AclEntryType.ALLOW).setPrincipal(owner)
+                .setPermissions(EnumSet.allOf(AclEntryPermission.class));
+        if (Files.isDirectory(path, LinkOption.NOFOLLOW_LINKS)) {
+            entry.setFlags(AclEntryFlag.FILE_INHERIT, AclEntryFlag.DIRECTORY_INHERIT);
+        }
+        view.setAcl(List.of(entry.build()));
+    }
+
+    /**
+     * Windows does not pass a new access control list of a directory to the files in it, and every account can open a
+     * file by its path, so the files that already exist also get the restricted list.
+     */
+    private static void restrictExistingFiles(Path directory, UserPrincipal owner) throws IOException {
+        try (Stream<Path> files = Files.list(directory)) {
+            for (Path file : (Iterable<Path>) files.filter(path -> Files.isRegularFile(path, LinkOption.NOFOLLOW_LINKS))
+                    .filter(path -> isValidName(String.valueOf(path.getFileName())))::iterator) {
+                restrictToOwner(file, owner);
+            }
+        }
+    }
+
     private static void forceDirectory(Path directory) {
         try (FileChannel channel = FileChannel.open(directory, StandardOpenOption.READ)) {
             channel.force(true);
