@@ -17,6 +17,8 @@ import static org.junit.jupiter.api.Assertions.*;
 import java.io.IOException;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.nio.file.attribute.PosixFileAttributeView;
+import java.nio.file.attribute.PosixFilePermissions;
 
 import org.eclipse.jdt.annotation.NonNullByDefault;
 import org.eclipse.jdt.annotation.Nullable;
@@ -46,7 +48,12 @@ public class Pkcs11PinTest {
         credentialsDirectory = Files.createDirectory(tempDir.resolve("credentials"));
         encryptedDirectory = Files.createDirectory(tempDir.resolve("credstore.openhab"));
         credentials = new SystemdCredsBackend(credentialsDirectory.toString(), encryptedDirectory);
-        pinFile = Files.writeString(tempDir.resolve("pin"), "123456\n").toString();
+        Path file = Files.writeString(tempDir.resolve("pin"), "123456\n");
+        // The PIN file must not be readable by every user
+        if (Files.getFileStore(file).supportsFileAttributeView(PosixFileAttributeView.class)) {
+            Files.setPosixFilePermissions(file, PosixFilePermissions.fromString("rw-------"));
+        }
+        pinFile = file.toString();
     }
 
     private void provideCredential(String sealType, String pin) throws IOException {

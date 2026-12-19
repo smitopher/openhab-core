@@ -21,9 +21,12 @@ import java.nio.charset.CodingErrorAction;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.nio.file.attribute.PosixFileAttributeView;
+import java.nio.file.attribute.PosixFilePermission;
 import java.util.Arrays;
 import java.util.List;
 import java.util.Optional;
+import java.util.Set;
 
 import org.eclipse.jdt.annotation.NonNullByDefault;
 import org.eclipse.jdt.annotation.Nullable;
@@ -128,8 +131,24 @@ final class Pkcs11Pin {
         return decode(bytes, "The PIN credential '" + name + "'");
     }
 
+    private static void checkFilePermissions(Path pinFile) throws IOException, PlatformKeyException {
+        if (!Files.getFileStore(pinFile).supportsFileAttributeView(PosixFileAttributeView.class)) {
+            return;
+        }
+        Set<PosixFilePermission> permissions = Files.getPosixFilePermissions(pinFile);
+        if (permissions.contains(PosixFilePermission.OTHERS_READ)
+                || permissions.contains(PosixFilePermission.OTHERS_WRITE)) {
+            throw new PlatformKeyException("Every user can read or change the PIN file '" + pinFile
+                    + "'. Remove the access for other users: run chmod 600, or set the file mode of the container secret to 0400 or 0440.");
+        }
+    }
+
     /**
      * Reads a PIN file. Links are followed, because container runtimes provide secret files through links.
+     * <p>
+     * A PIN file that every user can read or change is refused. Read access for a group is allowed, because a container
+     * platform such as Kubernetes can give the openHAB user access to a secret file through the file's group. On a file
+     * system without POSIX permissions, such as NTFS, the check is skipped.
      */
     private static char[] readFile(Path pinFile) throws PlatformKeyException {
         byte[] content;
@@ -137,6 +156,7 @@ final class Pkcs11Pin {
             if (!Files.isRegularFile(pinFile)) {
                 throw new PlatformKeyException("The PIN file '" + pinFile + "' does not exist");
             }
+            checkFilePermissions(pinFile);
             if (Files.size(pinFile) > MAX_PIN_SIZE) {
                 throw new PlatformKeyException(
                         "The PIN file '" + pinFile + "' is larger than " + MAX_PIN_SIZE + " bytes");
