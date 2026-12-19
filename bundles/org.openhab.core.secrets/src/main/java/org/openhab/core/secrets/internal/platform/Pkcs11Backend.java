@@ -27,6 +27,7 @@ import java.nio.file.Path;
 import java.nio.file.StandardCopyOption;
 import java.nio.file.StandardOpenOption;
 import java.nio.file.attribute.FileAttribute;
+import java.nio.file.attribute.PosixFileAttributeView;
 import java.nio.file.attribute.PosixFilePermission;
 import java.nio.file.attribute.PosixFilePermissions;
 import java.security.GeneralSecurityException;
@@ -57,6 +58,7 @@ import org.slf4j.LoggerFactory;
 class Pkcs11Backend implements PlatformBackend {
 
     static final String ID = "pkcs11";
+    private static final String SELF_TEST_NAME = "pkcs11-self-test";
     static final int MAX_PLAINTEXT_SIZE = 1024 * 1024;
 
     // The header of a blob is far below 4 KiB for every supported curve
@@ -164,18 +166,41 @@ class Pkcs11Backend implements PlatformBackend {
         } catch (PlatformKeyException e) {
             return describe(e);
         }
+        TokenKey opened;
         try {
-            token = opener.open(libraryPath, index, keyAlias, pin);
-            return null;
+            opened = opener.open(libraryPath, index, keyAlias, pin);
         } catch (PlatformKeyException e) {
             return describe(e);
         } finally {
             Arrays.fill(pin, '\0');
         }
+        try {
+            selfTest(opened);
+        } catch (GeneralSecurityException | PlatformKeyException e) {
+            opened.close();
+            return "The key '" + keyAlias + "' failed the ECDH self-test: " + describe(e)
+                    + ". A key without the CKA_DERIVE attribute fails this test. Create such a key again with that attribute.";
+        }
+        token = opened;
+        return null;
     }
 
     /**
-     * Joins the messages of an exception and its causes, so that a reason such as a locked PIN reaches the log.
+     * Seals and opens a test value. Logging in and reading the key does not show that the token runs ECDH with the
+     * key: a key without the CKA_DERIVE attribute fails only here. Without this test, values would seal but never open.
+     */
+    private static void selfTest(TokenKey token) throws GeneralSecurityException, PlatformKeyException {
+        byte[] value = SELF_TEST_NAME.getBytes(StandardCharsets.UTF_8);
+        byte[] opened = EcdhEnvelope.open(token, SELF_TEST_NAME,
+                EcdhEnvelope.seal(token.getPublicKey(), SELF_TEST_NAME, value));
+        if (!Arrays.equals(value, opened)) {
+            throw new PlatformKeyException("The test value changed");
+        }
+    }
+
+    /**
+     * Joins the messages of an exception and its causes, so that a reason such as a locked PIN reaches the log. A
+     * message that ends a sentence is followed by "Cause:", so that the next message does not continue the sentence.
      */
     static String describe(Throwable throwable) {
         StringBuilder description = new StringBuilder();
@@ -186,16 +211,33 @@ class Pkcs11Backend implements PlatformBackend {
                 continue;
             }
             if (!description.isEmpty()) {
-                description.append(": ");
+                description.append(description.charAt(description.length() - 1) == '.' ? " Cause: " : ": ");
             }
             description.append(message);
         }
         return description.isEmpty() ? throwable.getClass().getSimpleName() : description.toString();
     }
 
+    private static void checkPinFilePermissions(Path pinFile) throws IOException, PlatformKeyException {
+        if (!Files.getFileStore(pinFile).supportsFileAttributeView(PosixFileAttributeView.class)) {
+            return;
+        }
+        Set<PosixFilePermission> permissions = Files.getPosixFilePermissions(pinFile);
+        if (permissions.contains(PosixFilePermission.OTHERS_READ)
+                || permissions.contains(PosixFilePermission.OTHERS_WRITE)) {
+            throw new PlatformKeyException("Every user can read or change the PIN file '" + pinFile
+                    + "'. Remove the access for other users: run chmod 600, or set the file mode of the container secret to 0400 or 0440.");
+        }
+    }
+
     /**
      * Reads the PIN as UTF-8. Line breaks at the end are removed. Links are followed, because container runtimes
      * provide secret files through links.
+     * <p>
+     * A PIN file that every user can read or change is refused. Read access for a group is allowed, because a container
+     * platform such as Kubernetes can give the openHAB user access to a secret file through the file's group. On a file
+     * system without POSIX
+     * permissions, such as NTFS, the check is skipped.
      */
     static char[] readPin(Path pinFile) throws PlatformKeyException {
         byte[] content;
@@ -203,6 +245,7 @@ class Pkcs11Backend implements PlatformBackend {
             if (!Files.isRegularFile(pinFile)) {
                 throw new PlatformKeyException("The PIN file '" + pinFile + "' does not exist");
             }
+            checkPinFilePermissions(pinFile);
             if (Files.size(pinFile) > MAX_PIN_FILE_SIZE) {
                 throw new PlatformKeyException(
                         "The PIN file '" + pinFile + "' is larger than " + MAX_PIN_FILE_SIZE + " bytes");
