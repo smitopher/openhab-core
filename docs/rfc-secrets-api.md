@@ -192,7 +192,7 @@ The OpenBao add-on:
 - **`${ENCRYPTED:}`** uses OpenBao's Transit engine. The key never leaves OpenBao. The add-on derives the key from a context of Thing UID and parameter name, so ciphertext copied to another setting does not decrypt. Key rotation and `rewrap` re-encrypt the values and never expose the plaintext.
 - **Encrypt-only policy.** A user or CI job can produce `${ENCRYPTED:}` values for files but cannot decrypt anything. Only openHAB's identity can decrypt.
 - **Authentication.** The first release uses AppRole. The `role_id` is in the add-on settings, and the platform secure storage seals the `secret_id`. TLS certificate auth follows when core can give TLS a key in hardware (section 3).
-  - With a writable backend (`pkcs11`), an admin gives openHAB a single-use, response-wrapped `secret_id` with a short lifetime. The add-on unwraps it, seals the `secret_id`, removes the wrapping token from its settings and revokes the token of its test login.
+  - With a writable backend (`pkcs11`), an admin gives openHAB a single-use, response-wrapped `secret_id` with a short lifetime. The add-on unwraps it, seals the `secret_id`, removes the wrapping token from its settings and revokes the token of its test login. When the unwrap fails and a stored `secret_id` exists, the add-on keeps the stored one and logs a warning. OpenBao answers an expired token and a token that somebody else already unwrapped in the same way. So the warning names both cases: remove a used token from the settings, and if openHAB did not use the token, revoke all `secret_id` values of the role.
   - With the read-only `systemd-creds` backend, root seals the `secret_id` as the credential `org.openhab.secrets.openbao`, and a wrapping token is refused.
 - **Private settings.** Declarative Services copies the configuration of a component into its service properties, which every bundle and the Karaf console can read. The add-on settings can hold a wrapping token, so the add-on registers its providers itself, without service properties. Every secrets add-on must keep its settings out of its service properties.
 - **Transport.** The add-on requires `https`, except for a loopback address such as a local dev server. It never sends a request to a loopback address through a system proxy.
@@ -309,6 +309,19 @@ A manual test ran B3 with SoftHSM 2.6.1 and OpenJDK 21 on Ubuntu 26.04 in WSL on
 
 `keytool -genkeypair` makes an EC key without `CKA_DERIVE`. To make a key that works, give `keytool` a `SunPKCS11` configuration with `attributes(generate, CKO_PRIVATE_KEY, CKK_EC) = { CKA_DERIVE = true }`.
 
+**Containers.** A second manual test ran B6, which contains B3 and B4, with SoftHSM2 in Docker 29 on the same WSL host. First a small test program ran the backend in Debian 13 and Alpine containers. Then openHAB ran in an image built from openhab-docker, with the OpenBao add-on and an OpenBao 2.7.4 dev server in a second container. The PIN file came into the container as a file secret, and the token directory as a volume. The results:
+
+- The backend worked as the user 9001 of the openhab-docker images. A token that the Debian container (SoftHSM 2.6.1) made opened in the Alpine container (SoftHSM 2.7.0), and the other way.
+- The add-on refused `http` for the OpenBao container, so the test used TLS. It enrolled with a wrapping token, sealed the `secret_id` with `pkcs11` and removed the token from its settings. After a restart and in a new container, `${SECRET:}` and `${ENCRYPTED:}` references resolved, and no plaintext reached `userdata` or `conf`.
+- A wrapping token that somebody else unwrapped first did not change the stored `secret_id`, and the Things stayed online. The test found that the warning did not say what to do, and the OpenBao add-on now names both cases (section 4).
+- A copy of the sealed `secret_id` did not open with another token that had the same PIN and the same key alias.
+- A PIN file that the openhab user cannot read held the Things with `UNKNOWN_PROVIDER`, and the backend logged one warning. The test found that the warning did not name the problem, and B3 now says that the openhab user cannot read the file.
+- Docker Compose mounts a file secret from the host and keeps the owner and the mode of the host file, so set the mode on the host. A Docker Swarm secret has mode 0444 by default, and the backend refuses it. A Swarm secret with mode 0440 and group 9001 works. Kubernetes mounts a secret through links, and the backend follows them. The warning of B3 now names these cases.
+- A token directory that belongs to another user fails with `Cannot load the PKCS#11 library` and `CKR_GENERAL_ERROR`, because SoftHSM2 cannot read its token. Give the token directory to the openhab user.
+- The containers have no systemd, so the backend used a PIN file, as section 3 describes.
+
+The image for this test is not published. A build from an unreleased distribution needs a small change to the openhab-docker Dockerfiles, which download a released zip.
+
 **Supported Windows versions.** The `cng` backend supports Windows 11 with a TPM 2.0, because that is the only configuration that we tested. Earlier Windows versions, Windows Server and TPM 1.2 are not tested and not supported. The backend can work on an untested version, but we do not treat a problem there as a bug. The backend refuses a TPM 1.2, because the Platform Crypto Provider cannot keep an ECDH key on it.
 
 **Supported Macs.** The `secure-enclave` backend supports Macs with Apple Silicon on macOS 27, because that is the only configuration that we tested. Intel Macs, with or without a T2 chip, and earlier macOS versions are not tested and not supported. Apple stopped macOS updates for Intel Macs after macOS 26. On an Intel Mac, a USB token through `pkcs11` is the supported path, and SoftHSM2 can work but is not supported. We did not test openHAB as a LaunchDaemon before a user logs in, or a change of the account that runs openHAB.
@@ -374,7 +387,7 @@ Phase 1 is a stack of small pull requests. Each one builds and passes its tests 
 | B6 | Add the `secure-enclave` backend for macOS                     | B5         | Done, opens after B5            |
 | O1 | Add the OpenBao add-on, in openhab-addons                      | B1, B2, C2 | Done, opens after B1, B2 and C2 |
 
-The unit tests of B2, B3, B4, B5 and B6 use software stand-ins for the TPM, the token, CNG and the Secure Enclave. B5 also passed a manual test with a TPM 2.0 on Windows 11, and B6 with the Secure Enclave of an M2 Mac on macOS 27.3. B3 passed a manual test with SoftHSM2, which is a software token ([Platform support](#platform-support)). The branches of the pull requests that are not open yet are on the fork `smitopher/openhab-core`, and the OpenBao add-on is on `smitopher/openhab-addons`.
+The unit tests of B2, B3, B4, B5 and B6 use software stand-ins for the TPM, the token, CNG and the Secure Enclave. B5 also passed a manual test with a TPM 2.0 on Windows 11, and B6 with the Secure Enclave of an M2 Mac on macOS 27.3. B3 passed a manual test with SoftHSM2, which is a software token, and B6 with the OpenBao add-on passed the same test in Docker containers ([Platform support](#platform-support)). The branches of the pull requests that are not open yet are on the fork `smitopher/openhab-core`, and the OpenBao add-on is on `smitopher/openhab-addons`.
 
 **Test release.** An openhab-distro build with phase 1 and the OpenBao add-on ran on Ubuntu 26.04 with systemd 259 and a physical TPM, an Intel firmware TPM (PTT) with Secure Boot off. It used an OpenBao 2.7.4 dev server. The platform backend was `systemd-creds`, and a small test binding checked the resolved values. That binding is not meant for a pull request. The alpha ran next to a production openHAB 5.3.0.M6 on the same host, and the production instance kept running, with the same process, through the whole run. 13 of the 14 tests ran, and all of them passed:
 
@@ -523,3 +536,8 @@ Claude Opus 5.5 the bot
 **Revision 21:**
 
 - Added an open question about the Kubernetes auth method of OpenBao, which needs no `secret_id` but uses a bearer token that the cluster protects.
+
+**Revision 22:**
+
+- Added the results of a manual test of `pkcs11` with SoftHSM2 and the OpenBao add-on in Docker containers, with the file modes of Compose, Swarm and Kubernetes secrets and the error for a token directory of another user (Platform support and Phasing).
+- Described the warning of the OpenBao add-on for a wrapping token that cannot be unwrapped (section 4).
