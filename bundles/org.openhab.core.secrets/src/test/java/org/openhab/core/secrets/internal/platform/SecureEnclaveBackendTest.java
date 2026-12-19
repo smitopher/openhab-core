@@ -13,12 +13,15 @@
 package org.openhab.core.secrets.internal.platform;
 
 import static org.junit.jupiter.api.Assertions.*;
+import static org.junit.jupiter.api.Assumptions.assumeFalse;
 
 import java.io.IOException;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.nio.file.attribute.PosixFilePermission;
 import java.security.GeneralSecurityException;
+import java.util.Set;
 
 import org.eclipse.jdt.annotation.NonNullByDefault;
 import org.junit.jupiter.api.Test;
@@ -149,6 +152,24 @@ public class SecureEnclaveBackendTest {
         provider.agreementFails = true;
 
         assertRefused("CryptoTokenKit error -3");
+    }
+
+    @Test
+    @DisabledOnOs(OS.WINDOWS)
+    public void namesTheUserWhenTheDirectoryOfAnotherUserIsUnreadable() throws Exception {
+        storeOneValue();
+        Files.delete(keyFile());
+        Set<PosixFilePermission> permissions = Files.getPosixFilePermissions(sealedDirectory());
+        Files.setPosixFilePermissions(sealedDirectory(), Set.of());
+        try {
+            assumeFalse(Files.isReadable(sealedDirectory()), "the test user can read every directory");
+
+            String reason = assertRefused("cannot read the directory");
+
+            assertTrue(reason.contains("Run openHAB as that user again"), reason);
+        } finally {
+            Files.setPosixFilePermissions(sealedDirectory(), permissions);
+        }
     }
 
     @Test
