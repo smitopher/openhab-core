@@ -13,13 +13,17 @@
 package org.openhab.core.secrets.internal.platform;
 
 import static org.junit.jupiter.api.Assertions.*;
+import static org.junit.jupiter.api.Assumptions.assumeFalse;
 
 import java.io.IOException;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.nio.file.attribute.PosixFileAttributeView;
 import java.nio.file.attribute.PosixFilePermission;
 import java.nio.file.attribute.PosixFilePermissions;
+import java.security.GeneralSecurityException;
+import java.security.interfaces.ECPublicKey;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Optional;
@@ -51,6 +55,7 @@ public class Pkcs11BackendTest {
     private @NonNullByDefault({}) Path directory;
 
     private final SoftwareTokenKey token = new SoftwareTokenKey("secp256r1");
+    private final FailingTokenKey failingToken = new FailingTokenKey();
     private final List<String> pins = new ArrayList<>();
     private final List<char[]> pinArrays = new ArrayList<>();
     private int slotListIndex = -1;
@@ -59,8 +64,19 @@ public class Pkcs11BackendTest {
     @BeforeEach
     public void setUp() throws IOException {
         library = Files.writeString(tempDir.resolve("libykcs11.so"), "");
-        pinFile = Files.writeString(tempDir.resolve("pin"), "123456\n");
+        pinFile = privateFile("pin", "123456\n".getBytes(StandardCharsets.UTF_8));
         directory = tempDir.resolve("userdata").resolve("secrets").resolve("platform");
+    }
+
+    /**
+     * Writes a file that only the owner can read, because the backend refuses a PIN file that every user can read.
+     */
+    private Path privateFile(String name, byte[] content) throws IOException {
+        Path file = Files.write(tempDir.resolve(name), content);
+        if (Files.getFileStore(file).supportsFileAttributeView(PosixFileAttributeView.class)) {
+            Files.setPosixFilePermissions(file, PosixFilePermissions.fromString("rw-------"));
+        }
+        return file;
     }
 
     private Pkcs11Backend backend(@Nullable String library, @Nullable String slotListIndex, @Nullable String keyAlias,
@@ -220,11 +236,11 @@ public class Pkcs11BackendTest {
         assertReason("No PIN file", backend(libraryName, null, ALIAS, null));
         assertReason("does not exist", backend(libraryName, null, ALIAS, tempDir.resolve("missing").toString()));
         assertReason("is empty",
-                backend(libraryName, null, ALIAS, Files.writeString(tempDir.resolve("empty"), "\n").toString()));
+                backend(libraryName, null, ALIAS, privateFile("empty", new byte[] { '\n' }).toString()));
         assertReason("is larger", backend(libraryName, null, ALIAS,
-                Files.writeString(tempDir.resolve("large"), "1".repeat(257)).toString()));
-        assertReason("not UTF-8", backend(libraryName, null, ALIAS,
-                Files.write(tempDir.resolve("binary"), new byte[] { (byte) 0xff }).toString()));
+                privateFile("large", "1".repeat(257).getBytes(StandardCharsets.UTF_8)).toString()));
+        assertReason("not UTF-8",
+                backend(libraryName, null, ALIAS, privateFile("binary", new byte[] { (byte) 0xff }).toString()));
 
         assertTrue(pins.isEmpty());
     }
@@ -236,6 +252,81 @@ public class Pkcs11BackendTest {
 
         assertEquals("Cannot log in to the PKCS#11 token: load failed: CKR_PIN_LOCKED",
                 backend(library.toString(), null, ALIAS, pinFile.toString()).getUnavailableReason());
+    }
+
+    @Test
+    public void separatesASentenceFromItsCause() {
+        openFailure = new PlatformKeyException("The token refused the PIN. Each failed login uses one PIN attempt.",
+                new IOException("load failed", new IllegalStateException("CKR_PIN_INCORRECT")));
+
+        assertEquals(
+                "The token refused the PIN. Each failed login uses one PIN attempt. Cause: load failed: CKR_PIN_INCORRECT",
+                backend(library.toString(), null, ALIAS, pinFile.toString()).getUnavailableReason());
+    }
+
+    @Test
+    @DisabledOnOs(OS.WINDOWS)
+    public void refusesAPinFileThatEveryUserCanRead() throws IOException {
+        Files.setPosixFilePermissions(pinFile, PosixFilePermissions.fromString("rw-r--r--"));
+
+        assertReason("Every user can read or change the PIN file",
+                backend(library.toString(), null, ALIAS, pinFile.toString()));
+        assertTrue(pins.isEmpty());
+    }
+
+    @Test
+    @DisabledOnOs(OS.WINDOWS)
+    public void refusesAPinFileThatEveryUserCanChange() throws IOException {
+        Files.setPosixFilePermissions(pinFile, PosixFilePermissions.fromString("rw-----w-"));
+
+        assertReason("Every user can read or change the PIN file",
+                backend(library.toString(), null, ALIAS, pinFile.toString()));
+        assertTrue(pins.isEmpty());
+    }
+
+    @Test
+    @DisabledOnOs(OS.WINDOWS)
+    public void explainsAPinFileThatTheOpenHABUserCannotRead() throws IOException {
+        Files.setPosixFilePermissions(pinFile, PosixFilePermissions.fromString("---------"));
+        // root reads every file, so the test needs a user without that right
+        assumeFalse(Files.isReadable(pinFile));
+
+        assertReason("The openHAB user cannot read the PIN file",
+                backend(library.toString(), null, ALIAS, pinFile.toString()));
+        assertTrue(pins.isEmpty());
+    }
+
+    @Test
+    @DisabledOnOs(OS.WINDOWS)
+    public void namesTheHostFileForADockerComposeSecret() throws IOException {
+        Files.setPosixFilePermissions(pinFile, PosixFilePermissions.fromString("rw-r--r--"));
+
+        assertReason("Docker Compose mounts a file secret from the host",
+                backend(library.toString(), null, ALIAS, pinFile.toString()));
+    }
+
+    @Test
+    @DisabledOnOs(OS.WINDOWS)
+    public void acceptsAPinFileThatItsGroupCanRead() throws IOException {
+        Files.setPosixFilePermissions(pinFile, PosixFilePermissions.fromString("r--r-----"));
+
+        assertNull(backend(library.toString(), null, ALIAS, pinFile.toString()).getUnavailableReason());
+    }
+
+    @Test
+    public void refusesAKeyThatCannotRunEcdh() {
+        failingToken.failure = new GeneralSecurityException("The PKCS#11 token cannot run ECDH",
+                new IllegalStateException("CKR_KEY_FUNCTION_NOT_PERMITTED"));
+        Pkcs11Backend backend = new Pkcs11Backend(library.toString(), null, ALIAS, () -> "123456".toCharArray(),
+                directory, (path, index, alias, pin) -> failingToken);
+
+        String reason = backend.getUnavailableReason();
+
+        assertNotNull(reason);
+        assertTrue(String.valueOf(reason).contains("CKR_KEY_FUNCTION_NOT_PERMITTED"), reason);
+        assertTrue(String.valueOf(reason).contains("CKA_DERIVE"), reason);
+        assertTrue(failingToken.closed);
+        assertThrows(PlatformKeyException.class, () -> backend.store(NAME, new byte[] { 1 }));
     }
 
     @Test
@@ -266,6 +357,24 @@ public class Pkcs11BackendTest {
 
         assertTrue(token.closed);
         assertThrows(PlatformKeyException.class, () -> backend.load(NAME));
+    }
+
+    private static class FailingTokenKey extends SoftwareTokenKey {
+        @Nullable
+        GeneralSecurityException failure;
+
+        FailingTokenKey() {
+            super("secp256r1");
+        }
+
+        @Override
+        public byte[] agree(ECPublicKey otherKey) throws GeneralSecurityException {
+            GeneralSecurityException failure = this.failure;
+            if (failure != null) {
+                throw failure;
+            }
+            return super.agree(otherKey);
+        }
     }
 
     private static void assertReason(String expected, Pkcs11Backend backend) {

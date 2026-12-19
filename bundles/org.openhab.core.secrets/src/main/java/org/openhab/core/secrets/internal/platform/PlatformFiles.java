@@ -14,17 +14,34 @@ package org.openhab.core.secrets.internal.platform;
 
 import java.io.IOException;
 import java.nio.ByteBuffer;
+import java.nio.channels.FileChannel;
 import java.nio.channels.SeekableByteChannel;
+import java.nio.file.FileSystems;
 import java.nio.file.Files;
 import java.nio.file.LinkOption;
 import java.nio.file.Path;
+import java.nio.file.StandardCopyOption;
 import java.nio.file.StandardOpenOption;
+import java.nio.file.attribute.AclEntry;
+import java.nio.file.attribute.AclEntryFlag;
+import java.nio.file.attribute.AclEntryPermission;
+import java.nio.file.attribute.AclEntryType;
+import java.nio.file.attribute.AclFileAttributeView;
 import java.nio.file.attribute.BasicFileAttributes;
+import java.nio.file.attribute.FileAttribute;
+import java.nio.file.attribute.PosixFilePermission;
+import java.nio.file.attribute.PosixFilePermissions;
+import java.nio.file.attribute.UserPrincipal;
 import java.util.Arrays;
+import java.util.EnumSet;
+import java.util.List;
+import java.util.Set;
 import java.util.regex.Pattern;
+import java.util.stream.Stream;
 
 import org.eclipse.jdt.annotation.NonNullByDefault;
 import org.openhab.core.secrets.PlatformKeyException;
+import org.slf4j.LoggerFactory;
 
 /**
  * File helpers that the platform backends share.
@@ -41,8 +58,28 @@ final class PlatformFiles {
     }
 
     static void checkName(String name) {
-        if (!NAME_PATTERN.matcher(name).matches()) {
+        if (!isValidName(name)) {
             throw new IllegalArgumentException("Invalid credential name '" + name + "'");
+        }
+    }
+
+    static boolean isValidName(String name) {
+        return NAME_PATTERN.matcher(name).matches();
+    }
+
+    /**
+     * Counts the sealed values in a directory: the regular files with a valid name. Temporary files of
+     * {@link #write(Path, String, byte[])} start with a dot, so they do not count.
+     *
+     * @return the number of sealed values, or 0 if the directory does not exist
+     */
+    static long countSealedValues(Path directory) throws IOException {
+        if (!Files.isDirectory(directory, LinkOption.NOFOLLOW_LINKS)) {
+            return 0;
+        }
+        try (Stream<Path> files = Files.list(directory)) {
+            return files.filter(path -> Files.isRegularFile(path, LinkOption.NOFOLLOW_LINKS))
+                    .filter(path -> isValidName(String.valueOf(path.getFileName()))).count();
         }
     }
 
@@ -77,6 +114,110 @@ final class PlatformFiles {
             }
         } catch (IOException e) {
             throw new PlatformKeyException("Cannot read '" + path + "'", e);
+        }
+    }
+
+    /**
+     * Writes the blob to a temporary file, forces it to disk and renames it, so a crash or power loss never leaves a
+     * partial blob.
+     */
+    static void write(Path directory, String name, byte[] blob) throws PlatformKeyException {
+        Set<String> views = FileSystems.getDefault().supportedFileAttributeViews();
+        boolean posix = views.contains("posix");
+        boolean acl = !posix && views.contains("acl");
+        Path temporary = null;
+        try {
+            if (posix) {
+                Set<PosixFilePermission> ownerOnly = PosixFilePermissions.fromString("rwx------");
+                Files.createDirectories(directory, PosixFilePermissions.asFileAttribute(ownerOnly));
+                // The directory may exist from an older installation or a restored backup
+                Files.setPosixFilePermissions(directory, ownerOnly);
+            } else {
+                Files.createDirectories(directory);
+            }
+            // A valid name never starts with a dot, so the temporary file cannot replace another blob
+            FileAttribute<?>[] attributes = posix
+                    ? new FileAttribute<?>[] {
+                            PosixFilePermissions.asFileAttribute(PosixFilePermissions.fromString("rw-------")) }
+                    : new FileAttribute<?>[0];
+            temporary = Files.createTempFile(directory, ".", ".tmp", attributes);
+            if (acl) {
+                // The new, empty file has the default owner of the account that runs openHAB. The directory can have
+                // another owner, for example after a restore from a backup. For an elevated administrator, Windows
+                // makes the Administrators group the default owner.
+                UserPrincipal owner = Files.getOwner(temporary);
+                restrictToOwner(directory, owner);
+                restrictToOwner(temporary, owner);
+                restrictExistingFiles(directory, owner);
+            }
+            try (FileChannel channel = FileChannel.open(temporary, StandardOpenOption.WRITE)) {
+                ByteBuffer buffer = ByteBuffer.wrap(blob);
+                while (buffer.hasRemaining()) {
+                    channel.write(buffer);
+                }
+                channel.force(true);
+            }
+            Files.move(temporary, directory.resolve(name), StandardCopyOption.ATOMIC_MOVE,
+                    StandardCopyOption.REPLACE_EXISTING);
+            temporary = null;
+            forceDirectory(directory);
+        } catch (IOException e) {
+            throw new PlatformKeyException("Cannot write the sealed value '" + name + "' to " + directory, e);
+        } finally {
+            if (temporary != null) {
+                try {
+                    Files.deleteIfExists(temporary);
+                } catch (IOException e) {
+                    LoggerFactory.getLogger(PlatformFiles.class).debug("Cannot delete the temporary file '{}': {}",
+                            temporary, e.getMessage());
+                }
+            }
+        }
+    }
+
+    /**
+     * Forces the rename to disk. Linux supports this, but some platforms cannot open a directory, and then the rename
+     * reaches the disk with the next file system sync.
+     */
+    /**
+     * Replaces the access control list of a file or directory on Windows with one entry that gives the owner full
+     * access, like the POSIX permissions <code>rwx------</code>. A directory passes the entry to the files and
+     * directories that are created in it. Windows does not apply the new list to files that already exist in a
+     * directory.
+     */
+    static void restrictToOwner(Path path, UserPrincipal owner) throws IOException {
+        if (!Files.getFileStore(path).supportsFileAttributeView(AclFileAttributeView.class)) {
+            throw new IOException("'" + path + "' has no access control list");
+        }
+        AclFileAttributeView view = Files.getFileAttributeView(path, AclFileAttributeView.class,
+                LinkOption.NOFOLLOW_LINKS);
+        AclEntry.Builder entry = AclEntry.newBuilder().setType(AclEntryType.ALLOW).setPrincipal(owner)
+                .setPermissions(EnumSet.allOf(AclEntryPermission.class));
+        if (Files.isDirectory(path, LinkOption.NOFOLLOW_LINKS)) {
+            entry.setFlags(AclEntryFlag.FILE_INHERIT, AclEntryFlag.DIRECTORY_INHERIT);
+        }
+        view.setAcl(List.of(entry.build()));
+    }
+
+    /**
+     * Windows does not pass a new access control list of a directory to the files in it, and every account can open a
+     * file by its path, so the files that already exist also get the restricted list.
+     */
+    private static void restrictExistingFiles(Path directory, UserPrincipal owner) throws IOException {
+        try (Stream<Path> files = Files.list(directory)) {
+            for (Path file : (Iterable<Path>) files.filter(path -> Files.isRegularFile(path, LinkOption.NOFOLLOW_LINKS))
+                    .filter(path -> isValidName(String.valueOf(path.getFileName())))::iterator) {
+                restrictToOwner(file, owner);
+            }
+        }
+    }
+
+    private static void forceDirectory(Path directory) {
+        try (FileChannel channel = FileChannel.open(directory, StandardOpenOption.READ)) {
+            channel.force(true);
+        } catch (IOException e) {
+            LoggerFactory.getLogger(PlatformFiles.class).debug("Cannot force the directory '{}' to disk: {}", directory,
+                    e.getMessage());
         }
     }
 }
