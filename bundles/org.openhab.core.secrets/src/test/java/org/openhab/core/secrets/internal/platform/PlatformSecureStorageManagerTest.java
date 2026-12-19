@@ -20,6 +20,8 @@ import java.io.IOException;
 import java.math.BigDecimal;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.nio.file.attribute.PosixFileAttributeView;
+import java.nio.file.attribute.PosixFilePermissions;
 import java.util.ArrayList;
 import java.util.Dictionary;
 import java.util.HashMap;
@@ -30,6 +32,8 @@ import org.eclipse.jdt.annotation.NonNullByDefault;
 import org.eclipse.jdt.annotation.Nullable;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.condition.DisabledOnOs;
+import org.junit.jupiter.api.condition.OS;
 import org.junit.jupiter.api.io.TempDir;
 import org.mockito.ArgumentCaptor;
 import org.openhab.core.secrets.PlatformSecureStorage;
@@ -55,6 +59,8 @@ public class PlatformSecureStorageManagerTest {
     private final SoftwareTokenKey token = new SoftwareTokenKey("secp256r1");
     private final List<String> pins = new ArrayList<>();
     private boolean tpmCanSealPin;
+    private final FakeCngProvider cngProvider = new FakeCngProvider();
+    private final FakeSecureEnclaveProvider secureEnclaveProvider = new FakeSecureEnclaveProvider();
 
     @BeforeEach
     public void setUp() throws IOException {
@@ -70,7 +76,7 @@ public class PlatformSecureStorageManagerTest {
                 tempDir.resolve("platform"), (library, slotListIndex, keyAlias, pin) -> {
                     pins.add(new String(pin));
                     return token;
-                }, () -> tpmCanSealPin);
+                }, () -> tpmCanSealPin, cngProvider::open, secureEnclaveProvider::open);
     }
 
     private Map<String, Object> pkcs11Config() throws IOException {
@@ -79,8 +85,18 @@ public class PlatformSecureStorageManagerTest {
                 Files.writeString(tempDir.resolve("libykcs11.so"), "").toString(),
                 PlatformSecureStorageManager.CONFIG_PKCS11_SLOT_LIST_INDEX, new BigDecimal(0),
                 PlatformSecureStorageManager.CONFIG_PKCS11_KEY_ALIAS, "key",
-                PlatformSecureStorageManager.CONFIG_PKCS11_PIN_FILE,
-                Files.writeString(tempDir.resolve("pin"), "123456").toString());
+                PlatformSecureStorageManager.CONFIG_PKCS11_PIN_FILE, pinFile().toString());
+    }
+
+    /**
+     * Writes a PIN file that only the owner can read, because the backend refuses a PIN file that every user can read.
+     */
+    private Path pinFile() throws IOException {
+        Path file = Files.writeString(tempDir.resolve("pin"), "123456");
+        if (Files.getFileStore(file).supportsFileAttributeView(PosixFileAttributeView.class)) {
+            Files.setPosixFilePermissions(file, PosixFilePermissions.fromString("rw-------"));
+        }
+        return file;
     }
 
     @Test
@@ -196,6 +212,71 @@ public class PlatformSecureStorageManagerTest {
     @Test
     public void registersNothingWhenPkcs11IsNotConfigured() {
         createManager(Map.of(PlatformSecureStorageManager.CONFIG_BACKEND, Pkcs11Backend.ID));
+
+        verify(bundleContext, never()).registerService(eq(PlatformSecureStorage.class),
+                any(PlatformSecureStorage.class), any());
+    }
+
+    @Test
+    public void registersCngBackendWithTheConfiguredKeyName() {
+        PlatformSecureStorageManager manager = createManager(Map.of(PlatformSecureStorageManager.CONFIG_BACKEND,
+                CngBackend.ID, PlatformSecureStorageManager.CONFIG_CNG_KEY_NAME, "openHAB test"));
+
+        ArgumentCaptor<PlatformSecureStorage> storage = ArgumentCaptor.forClass(PlatformSecureStorage.class);
+        verify(bundleContext).registerService(eq(PlatformSecureStorage.class), storage.capture(), any());
+        assertEquals(CngBackend.ID, storage.getValue().getBackendId());
+        assertEquals(List.of("openHAB test"), cngProvider.createdKeys);
+
+        manager.deactivate();
+
+        assertTrue(cngProvider.closed);
+    }
+
+    @Test
+    public void registersNothingForASoftwareCngKey() {
+        cngProvider.implementationType = CngProvider.IMPL_SOFTWARE_FLAG;
+
+        createManager(Map.of(PlatformSecureStorageManager.CONFIG_BACKEND, CngBackend.ID));
+
+        verify(bundleContext, never()).registerService(eq(PlatformSecureStorage.class),
+                any(PlatformSecureStorage.class), any());
+    }
+
+    @Test
+    public void registersSecureEnclaveBackendWithTheKeyFileNextToTheSealedValues() {
+        PlatformSecureStorageManager manager = createManager(
+                Map.of(PlatformSecureStorageManager.CONFIG_BACKEND, SecureEnclaveBackend.ID));
+
+        ArgumentCaptor<PlatformSecureStorage> storage = ArgumentCaptor.forClass(PlatformSecureStorage.class);
+        verify(bundleContext).registerService(eq(PlatformSecureStorage.class), storage.capture(), any());
+        assertEquals(SecureEnclaveBackend.ID, storage.getValue().getBackendId());
+        assertTrue(Files
+                .isRegularFile(tempDir.resolve(SecureEnclaveBackend.ID).resolve(SecureEnclaveBackend.KEY_FILE_NAME)));
+
+        manager.deactivate();
+
+        assertTrue(secureEnclaveProvider.handedOut.get(0).closed);
+    }
+
+    @Test
+    @DisabledOnOs(OS.MAC)
+    public void registersNothingForSecureEnclaveOffMacOs() {
+        new PlatformSecureStorageManager(bundleContext,
+                Map.of(PlatformSecureStorageManager.CONFIG_BACKEND, SecureEnclaveBackend.ID), variable -> null,
+                tempDir.resolve("platform"), (library, slotListIndex, keyAlias, pin) -> token, () -> false,
+                CngBackend::openPlatformProvider, SecureEnclaveBackend::openPlatformProvider);
+
+        verify(bundleContext, never()).registerService(eq(PlatformSecureStorage.class),
+                any(PlatformSecureStorage.class), any());
+    }
+
+    @Test
+    @DisabledOnOs(OS.WINDOWS)
+    public void registersNothingForCngOffWindows() {
+        new PlatformSecureStorageManager(bundleContext,
+                Map.of(PlatformSecureStorageManager.CONFIG_BACKEND, CngBackend.ID), variable -> null,
+                tempDir.resolve("platform"), (library, slotListIndex, keyAlias, pin) -> token, () -> false,
+                CngBackend::openPlatformProvider, SecureEnclaveBackend::openPlatformProvider);
 
         verify(bundleContext, never()).registerService(eq(PlatformSecureStorage.class),
                 any(PlatformSecureStorage.class), any());

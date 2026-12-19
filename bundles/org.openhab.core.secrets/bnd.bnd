@@ -3,3 +3,6 @@ Bundle-SymbolicName: ${project.artifactId}
 # The platform secure storage is registered without Declarative Services, and only when its backend is available.
 # This declaration lets add-ons that reference the service resolve.
 Provide-Capability: osgi.service;objectClass:List<String>="org.openhab.core.secrets.PlatformSecureStorage"
+
+# JNA is needed only by the cng backend on Windows
+Import-Package: com.sun.jna.*;resolution:=optional, *

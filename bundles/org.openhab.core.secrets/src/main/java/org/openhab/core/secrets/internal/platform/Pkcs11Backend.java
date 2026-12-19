@@ -12,28 +12,17 @@
  */
 package org.openhab.core.secrets.internal.platform;
 
-import java.io.IOException;
-import java.nio.ByteBuffer;
-import java.nio.channels.FileChannel;
-import java.nio.file.FileSystems;
+import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.LinkOption;
 import java.nio.file.Path;
-import java.nio.file.StandardCopyOption;
-import java.nio.file.StandardOpenOption;
-import java.nio.file.attribute.FileAttribute;
-import java.nio.file.attribute.PosixFilePermission;
-import java.nio.file.attribute.PosixFilePermissions;
 import java.security.GeneralSecurityException;
 import java.util.Arrays;
 import java.util.Optional;
-import java.util.Set;
 
 import org.eclipse.jdt.annotation.NonNullByDefault;
 import org.eclipse.jdt.annotation.Nullable;
 import org.openhab.core.secrets.PlatformKeyException;
-import org.slf4j.Logger;
-import org.slf4j.LoggerFactory;
 
 /**
  * Seals values with an EC key on a PKCS#11 token, such as a YubiKey PIV slot or an HSM, and stores the blobs in a
@@ -52,6 +41,7 @@ import org.slf4j.LoggerFactory;
 class Pkcs11Backend implements PlatformBackend {
 
     static final String ID = "pkcs11";
+    private static final String SELF_TEST_NAME = "pkcs11-self-test";
     static final int MAX_PLAINTEXT_SIZE = 1024 * 1024;
 
     // The header of a blob is far below 4 KiB for every supported curve
@@ -72,8 +62,6 @@ class Pkcs11Backend implements PlatformBackend {
     interface PinReader {
         char[] read() throws PlatformKeyException;
     }
-
-    private final Logger logger = LoggerFactory.getLogger(Pkcs11Backend.class);
 
     private final @Nullable String library;
     private final @Nullable String slotListIndex;
@@ -158,18 +146,41 @@ class Pkcs11Backend implements PlatformBackend {
         } catch (PlatformKeyException e) {
             return describe(e);
         }
+        TokenKey opened;
         try {
-            token = opener.open(libraryPath, index, keyAlias, pin);
-            return null;
+            opened = opener.open(libraryPath, index, keyAlias, pin);
         } catch (PlatformKeyException e) {
             return describe(e);
         } finally {
             Arrays.fill(pin, '\0');
         }
+        try {
+            selfTest(opened);
+        } catch (GeneralSecurityException | PlatformKeyException e) {
+            opened.close();
+            return "The key '" + keyAlias + "' failed the ECDH self-test: " + describe(e)
+                    + ". A key without the CKA_DERIVE attribute fails this test. Create such a key again with that attribute.";
+        }
+        token = opened;
+        return null;
     }
 
     /**
-     * Joins the messages of an exception and its causes, so that a reason such as a locked PIN reaches the log.
+     * Seals and opens a test value. Logging in and reading the key does not show that the token runs ECDH with the
+     * key: a key without the CKA_DERIVE attribute fails only here. Without this test, values would seal but never open.
+     */
+    private static void selfTest(TokenKey token) throws GeneralSecurityException, PlatformKeyException {
+        byte[] value = SELF_TEST_NAME.getBytes(StandardCharsets.UTF_8);
+        byte[] opened = EcdhEnvelope.open(token, SELF_TEST_NAME,
+                EcdhEnvelope.seal(token.getPublicKey(), SELF_TEST_NAME, value));
+        if (!Arrays.equals(value, opened)) {
+            throw new PlatformKeyException("The test value changed");
+        }
+    }
+
+    /**
+     * Joins the messages of an exception and its causes, so that a reason such as a locked PIN reaches the log. A
+     * message that ends a sentence is followed by "Cause:", so that the next message does not continue the sentence.
      */
     static String describe(Throwable throwable) {
         StringBuilder description = new StringBuilder();
@@ -180,7 +191,7 @@ class Pkcs11Backend implements PlatformBackend {
                 continue;
             }
             if (!description.isEmpty()) {
-                description.append(": ");
+                description.append(description.charAt(description.length() - 1) == '.' ? " Cause: " : ": ");
             }
             description.append(message);
         }
@@ -212,65 +223,7 @@ class Pkcs11Backend implements PlatformBackend {
         } catch (GeneralSecurityException e) {
             throw new PlatformKeyException("Cannot seal the value '" + name + "'", e);
         }
-        write(name, blob);
-    }
-
-    /**
-     * Writes the blob to a temporary file, forces it to disk and renames it, so a crash or power loss never leaves a
-     * partial blob.
-     */
-    private void write(String name, byte[] blob) throws PlatformKeyException {
-        boolean posix = FileSystems.getDefault().supportedFileAttributeViews().contains("posix");
-        Path temporary = null;
-        try {
-            if (posix) {
-                Set<PosixFilePermission> ownerOnly = PosixFilePermissions.fromString("rwx------");
-                Files.createDirectories(directory, PosixFilePermissions.asFileAttribute(ownerOnly));
-                // The directory may exist from an older installation or a restored backup
-                Files.setPosixFilePermissions(directory, ownerOnly);
-            } else {
-                Files.createDirectories(directory);
-            }
-            // A valid name never starts with a dot, so the temporary file cannot replace another blob
-            FileAttribute<?>[] attributes = posix
-                    ? new FileAttribute<?>[] {
-                            PosixFilePermissions.asFileAttribute(PosixFilePermissions.fromString("rw-------")) }
-                    : new FileAttribute<?>[0];
-            temporary = Files.createTempFile(directory, ".", ".tmp", attributes);
-            try (FileChannel channel = FileChannel.open(temporary, StandardOpenOption.WRITE)) {
-                ByteBuffer buffer = ByteBuffer.wrap(blob);
-                while (buffer.hasRemaining()) {
-                    channel.write(buffer);
-                }
-                channel.force(true);
-            }
-            Files.move(temporary, directory.resolve(name), StandardCopyOption.ATOMIC_MOVE,
-                    StandardCopyOption.REPLACE_EXISTING);
-            temporary = null;
-            forceDirectory();
-        } catch (IOException e) {
-            throw new PlatformKeyException("Cannot write the sealed value '" + name + "' to " + directory, e);
-        } finally {
-            if (temporary != null) {
-                try {
-                    Files.deleteIfExists(temporary);
-                } catch (IOException e) {
-                    logger.debug("Cannot delete the temporary file '{}': {}", temporary, e.getMessage());
-                }
-            }
-        }
-    }
-
-    /**
-     * Forces the rename to disk. Linux supports this, but some platforms cannot open a directory, and then the rename
-     * reaches the disk with the next file system sync.
-     */
-    private void forceDirectory() {
-        try (FileChannel channel = FileChannel.open(directory, StandardOpenOption.READ)) {
-            channel.force(true);
-        } catch (IOException e) {
-            logger.debug("Cannot force the directory '{}' to disk: {}", directory, e.getMessage());
-        }
+        PlatformFiles.write(directory, name, blob);
     }
 
     private synchronized TokenKey requireToken() throws PlatformKeyException {
