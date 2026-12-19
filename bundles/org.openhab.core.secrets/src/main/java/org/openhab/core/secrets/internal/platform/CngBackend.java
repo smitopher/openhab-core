@@ -1,0 +1,206 @@
+/*
+ * Copyright (c) 2010-2026 Contributors to the openHAB project
+ *
+ * See the NOTICE file(s) distributed with this work for additional
+ * information.
+ *
+ * This program and the accompanying materials are made available under the
+ * terms of the Eclipse Public License 2.0 which is available at
+ * http://www.eclipse.org/legal/epl-2.0
+ *
+ * SPDX-License-Identifier: EPL-2.0
+ */
+package org.openhab.core.secrets.internal.platform;
+
+import java.nio.file.Files;
+import java.nio.file.LinkOption;
+import java.nio.file.Path;
+import java.security.GeneralSecurityException;
+import java.util.Locale;
+import java.util.Optional;
+
+import org.eclipse.jdt.annotation.NonNullByDefault;
+import org.eclipse.jdt.annotation.Nullable;
+import org.openhab.core.secrets.PlatformKeyException;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
+
+/**
+ * Seals values with an ECDH P-256 key in the TPM on Windows, through the Microsoft Platform Crypto Provider of CNG,
+ * and stores the blobs in a directory.
+ * <p>
+ * The key belongs to the account that runs openHAB. The backend creates it on the first start, and it can only be used
+ * by that account on this host. The blobs have the {@link EcdhEnvelope} format of the <code>pkcs11</code> backend.
+ * <p>
+ * The backend refuses the key if the provider does not report hardware or if the key can be exported. It never uses
+ * another provider.
+ *
+ * @author Christopher Smith - Initial contribution
+ */
+@NonNullByDefault
+class CngBackend implements PlatformBackend {
+
+    static final String ID = "cng";
+    static final String DEFAULT_KEY_NAME = "openHAB Platform Secure Storage";
+    static final int MAX_PLAINTEXT_SIZE = 1024 * 1024;
+
+    // The header of a P-256 blob is below 128 bytes
+    private static final int MAX_BLOB_SIZE = MAX_PLAINTEXT_SIZE + 4096;
+
+    private final Logger logger = LoggerFactory.getLogger(CngBackend.class);
+
+    private final String keyName;
+    private final Path directory;
+    private final CngProvider.Opener opener;
+
+    private boolean checked;
+    private @Nullable String unavailableReason;
+    private @Nullable CngProvider provider;
+    private @Nullable TokenKey token;
+
+    /**
+     * @param keyName the name of the key in the key store of the openHAB account, or <code>null</code> for
+     *            {@link #DEFAULT_KEY_NAME}
+     * @param directory the directory for the sealed blobs
+     * @param opener opens the Platform Crypto Provider
+     */
+    CngBackend(@Nullable String keyName, Path directory, CngProvider.Opener opener) {
+        this.keyName = keyName != null ? keyName : DEFAULT_KEY_NAME;
+        this.directory = directory;
+        this.opener = opener;
+    }
+
+    /**
+     * Opens the Platform Crypto Provider on Windows. This class refers to JNA only through {@link NcryptProvider}, so
+     * the manager can load it on hosts without JNA.
+     *
+     * @throws GeneralSecurityException if the host is not Windows, JNA is not available, or the provider cannot be
+     *             opened
+     */
+    static CngProvider openPlatformProvider() throws GeneralSecurityException {
+        String os = System.getProperty("os.name");
+        if (os == null || !os.toLowerCase(Locale.ROOT).startsWith("windows")) {
+            throw new GeneralSecurityException("The cng backend needs Windows, but this host runs " + os);
+        }
+        try {
+            return NcryptProvider.open();
+        } catch (LinkageError e) {
+            throw new GeneralSecurityException("Cannot call ncrypt.dll through JNA", e);
+        }
+    }
+
+    @Override
+    public String getBackendId() {
+        return ID;
+    }
+
+    @Override
+    public boolean isWritable() {
+        return true;
+    }
+
+    /**
+     * Opens or creates the key on the first call. Later calls return the first result.
+     */
+    @Override
+    public synchronized @Nullable String getUnavailableReason() {
+        if (!checked) {
+            checked = true;
+            unavailableReason = connect();
+        }
+        return unavailableReason;
+    }
+
+    private @Nullable String connect() {
+        CngProvider provider;
+        try {
+            provider = opener.open();
+        } catch (GeneralSecurityException e) {
+            return Pkcs11Backend.describe(e);
+        }
+        CngProvider.Key key = null;
+        boolean connected = false;
+        try {
+            // The provider handle opens and creates the key, so the key is in the provider that this checks
+            int implementationType = provider.getImplementationType();
+            if ((implementationType & CngProvider.IMPL_HARDWARE_FLAG) == 0
+                    || (implementationType & CngProvider.IMPL_SOFTWARE_FLAG) != 0) {
+                return "The CNG provider does not keep keys in hardware (implementation type 0x"
+                        + Integer.toHexString(implementationType) + ")";
+            }
+            key = provider.openKey(keyName);
+            if (key == null) {
+                key = provider.createKey(keyName);
+                logger.info("Created the TPM key '{}' for the platform secure storage", keyName);
+            }
+            int exportPolicy = key.getExportPolicy();
+            if (exportPolicy != 0) {
+                return "The CNG key '" + keyName + "' can be exported (export policy 0x"
+                        + Integer.toHexString(exportPolicy) + ")";
+            }
+            token = new CngTokenKey(key);
+            this.provider = provider;
+            connected = true;
+            return null;
+        } catch (GeneralSecurityException e) {
+            return "Cannot use the CNG key '" + keyName + "': " + Pkcs11Backend.describe(e);
+        } finally {
+            if (!connected) {
+                if (key != null) {
+                    key.close();
+                }
+                provider.close();
+            }
+        }
+    }
+
+    @Override
+    public Optional<byte[]> load(String name) throws PlatformKeyException {
+        PlatformFiles.checkName(name);
+        TokenKey token = requireToken();
+        Path path = directory.resolve(name);
+        if (!Files.exists(path, LinkOption.NOFOLLOW_LINKS)) {
+            return Optional.empty();
+        }
+        byte[] blob = PlatformFiles.read(path, MAX_BLOB_SIZE);
+        return Optional.of(EcdhEnvelope.open(token, name, blob));
+    }
+
+    @Override
+    public synchronized void store(String name, byte[] plaintext) throws PlatformKeyException {
+        PlatformFiles.checkName(name);
+        if (plaintext.length > MAX_PLAINTEXT_SIZE) {
+            throw new PlatformKeyException("The value '" + name + "' is larger than " + MAX_PLAINTEXT_SIZE + " bytes");
+        }
+        TokenKey token = requireToken();
+        byte[] blob;
+        try {
+            blob = EcdhEnvelope.seal(token.getPublicKey(), name, plaintext);
+        } catch (GeneralSecurityException e) {
+            throw new PlatformKeyException("Cannot seal the value '" + name + "'", e);
+        }
+        PlatformFiles.write(directory, name, blob);
+    }
+
+    private synchronized TokenKey requireToken() throws PlatformKeyException {
+        TokenKey token = this.token;
+        if (token == null) {
+            throw new PlatformKeyException("The CNG key is not available");
+        }
+        return token;
+    }
+
+    @Override
+    public synchronized void close() {
+        TokenKey token = this.token;
+        this.token = null;
+        if (token != null) {
+            token.close();
+        }
+        CngProvider provider = this.provider;
+        this.provider = null;
+        if (provider != null) {
+            provider.close();
+        }
+    }
+}

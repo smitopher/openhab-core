@@ -30,6 +30,8 @@ import org.eclipse.jdt.annotation.NonNullByDefault;
 import org.eclipse.jdt.annotation.Nullable;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.condition.DisabledOnOs;
+import org.junit.jupiter.api.condition.OS;
 import org.junit.jupiter.api.io.TempDir;
 import org.mockito.ArgumentCaptor;
 import org.openhab.core.secrets.PlatformSecureStorage;
@@ -55,6 +57,7 @@ public class PlatformSecureStorageManagerTest {
     private final SoftwareTokenKey token = new SoftwareTokenKey("secp256r1");
     private final List<String> pins = new ArrayList<>();
     private boolean tpmCanSealPin;
+    private final FakeCngProvider cngProvider = new FakeCngProvider();
 
     @BeforeEach
     public void setUp() throws IOException {
@@ -70,7 +73,7 @@ public class PlatformSecureStorageManagerTest {
                 tempDir.resolve("platform"), (library, slotListIndex, keyAlias, pin) -> {
                     pins.add(new String(pin));
                     return token;
-                }, () -> tpmCanSealPin);
+                }, () -> tpmCanSealPin, cngProvider::open);
     }
 
     private Map<String, Object> pkcs11Config() throws IOException {
@@ -196,6 +199,43 @@ public class PlatformSecureStorageManagerTest {
     @Test
     public void registersNothingWhenPkcs11IsNotConfigured() {
         createManager(Map.of(PlatformSecureStorageManager.CONFIG_BACKEND, Pkcs11Backend.ID));
+
+        verify(bundleContext, never()).registerService(eq(PlatformSecureStorage.class),
+                any(PlatformSecureStorage.class), any());
+    }
+
+    @Test
+    public void registersCngBackendWithTheConfiguredKeyName() {
+        PlatformSecureStorageManager manager = createManager(Map.of(PlatformSecureStorageManager.CONFIG_BACKEND,
+                CngBackend.ID, PlatformSecureStorageManager.CONFIG_CNG_KEY_NAME, "openHAB test"));
+
+        ArgumentCaptor<PlatformSecureStorage> storage = ArgumentCaptor.forClass(PlatformSecureStorage.class);
+        verify(bundleContext).registerService(eq(PlatformSecureStorage.class), storage.capture(), any());
+        assertEquals(CngBackend.ID, storage.getValue().getBackendId());
+        assertEquals(List.of("openHAB test"), cngProvider.createdKeys);
+
+        manager.deactivate();
+
+        assertTrue(cngProvider.closed);
+    }
+
+    @Test
+    public void registersNothingForASoftwareCngKey() {
+        cngProvider.implementationType = CngProvider.IMPL_SOFTWARE_FLAG;
+
+        createManager(Map.of(PlatformSecureStorageManager.CONFIG_BACKEND, CngBackend.ID));
+
+        verify(bundleContext, never()).registerService(eq(PlatformSecureStorage.class),
+                any(PlatformSecureStorage.class), any());
+    }
+
+    @Test
+    @DisabledOnOs(OS.WINDOWS)
+    public void registersNothingForCngOffWindows() {
+        new PlatformSecureStorageManager(bundleContext,
+                Map.of(PlatformSecureStorageManager.CONFIG_BACKEND, CngBackend.ID), variable -> null,
+                tempDir.resolve("platform"), (library, slotListIndex, keyAlias, pin) -> token, () -> false,
+                CngBackend::openPlatformProvider);
 
         verify(bundleContext, never()).registerService(eq(PlatformSecureStorage.class),
                 any(PlatformSecureStorage.class), any());

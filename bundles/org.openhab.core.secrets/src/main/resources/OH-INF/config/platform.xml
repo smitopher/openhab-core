@@ -14,6 +14,7 @@
 			<options>
 				<option value="systemd-creds">systemd-creds (TPM)</option>
 				<option value="pkcs11">PKCS#11 token (YubiKey PIV, HSM)</option>
+				<option value="cng">Windows TPM (CNG)</option>
 			</options>
 			<limitToOptions>true</limitToOptions>
 		</parameter>
@@ -54,6 +55,13 @@
 				seal the PIN with a TPM, such as a container without systemd. On a host with a TPM and systemd, openHAB refuses a
 				PIN file. The PIN is useless without the token. openHAB logs in once at each start and after each configuration
 				change, and each login with a wrong PIN uses one PIN attempt.</description>
+		</parameter>
+		<parameter name="cngKeyName" type="text">
+			<label>CNG Key Name</label>
+			<description>The name of the TPM key in the Microsoft Platform Crypto Provider. The key belongs to the account that
+				runs openHAB, and openHAB creates it on the first start.</description>
+			<default>openHAB Platform Secure Storage</default>
+			<advanced>true</advanced>
 		</parameter>
 	</config-description>
 

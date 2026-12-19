@@ -12,28 +12,16 @@
  */
 package org.openhab.core.secrets.internal.platform;
 
-import java.io.IOException;
-import java.nio.ByteBuffer;
-import java.nio.channels.FileChannel;
-import java.nio.file.FileSystems;
 import java.nio.file.Files;
 import java.nio.file.LinkOption;
 import java.nio.file.Path;
-import java.nio.file.StandardCopyOption;
-import java.nio.file.StandardOpenOption;
-import java.nio.file.attribute.FileAttribute;
-import java.nio.file.attribute.PosixFilePermission;
-import java.nio.file.attribute.PosixFilePermissions;
 import java.security.GeneralSecurityException;
 import java.util.Arrays;
 import java.util.Optional;
-import java.util.Set;
 
 import org.eclipse.jdt.annotation.NonNullByDefault;
 import org.eclipse.jdt.annotation.Nullable;
 import org.openhab.core.secrets.PlatformKeyException;
-import org.slf4j.Logger;
-import org.slf4j.LoggerFactory;
 
 /**
  * Seals values with an EC key on a PKCS#11 token, such as a YubiKey PIV slot or an HSM, and stores the blobs in a
@@ -72,8 +60,6 @@ class Pkcs11Backend implements PlatformBackend {
     interface PinReader {
         char[] read() throws PlatformKeyException;
     }
-
-    private final Logger logger = LoggerFactory.getLogger(Pkcs11Backend.class);
 
     private final @Nullable String library;
     private final @Nullable String slotListIndex;
@@ -212,65 +198,7 @@ class Pkcs11Backend implements PlatformBackend {
         } catch (GeneralSecurityException e) {
             throw new PlatformKeyException("Cannot seal the value '" + name + "'", e);
         }
-        write(name, blob);
-    }
-
-    /**
-     * Writes the blob to a temporary file, forces it to disk and renames it, so a crash or power loss never leaves a
-     * partial blob.
-     */
-    private void write(String name, byte[] blob) throws PlatformKeyException {
-        boolean posix = FileSystems.getDefault().supportedFileAttributeViews().contains("posix");
-        Path temporary = null;
-        try {
-            if (posix) {
-                Set<PosixFilePermission> ownerOnly = PosixFilePermissions.fromString("rwx------");
-                Files.createDirectories(directory, PosixFilePermissions.asFileAttribute(ownerOnly));
-                // The directory may exist from an older installation or a restored backup
-                Files.setPosixFilePermissions(directory, ownerOnly);
-            } else {
-                Files.createDirectories(directory);
-            }
-            // A valid name never starts with a dot, so the temporary file cannot replace another blob
-            FileAttribute<?>[] attributes = posix
-                    ? new FileAttribute<?>[] {
-                            PosixFilePermissions.asFileAttribute(PosixFilePermissions.fromString("rw-------")) }
-                    : new FileAttribute<?>[0];
-            temporary = Files.createTempFile(directory, ".", ".tmp", attributes);
-            try (FileChannel channel = FileChannel.open(temporary, StandardOpenOption.WRITE)) {
-                ByteBuffer buffer = ByteBuffer.wrap(blob);
-                while (buffer.hasRemaining()) {
-                    channel.write(buffer);
-                }
-                channel.force(true);
-            }
-            Files.move(temporary, directory.resolve(name), StandardCopyOption.ATOMIC_MOVE,
-                    StandardCopyOption.REPLACE_EXISTING);
-            temporary = null;
-            forceDirectory();
-        } catch (IOException e) {
-            throw new PlatformKeyException("Cannot write the sealed value '" + name + "' to " + directory, e);
-        } finally {
-            if (temporary != null) {
-                try {
-                    Files.deleteIfExists(temporary);
-                } catch (IOException e) {
-                    logger.debug("Cannot delete the temporary file '{}': {}", temporary, e.getMessage());
-                }
-            }
-        }
-    }
-
-    /**
-     * Forces the rename to disk. Linux supports this, but some platforms cannot open a directory, and then the rename
-     * reaches the disk with the next file system sync.
-     */
-    private void forceDirectory() {
-        try (FileChannel channel = FileChannel.open(directory, StandardOpenOption.READ)) {
-            channel.force(true);
-        } catch (IOException e) {
-            logger.debug("Cannot force the directory '{}' to disk: {}", directory, e.getMessage());
-        }
+        PlatformFiles.write(directory, name, blob);
     }
 
     private synchronized TokenKey requireToken() throws PlatformKeyException {
