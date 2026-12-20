@@ -141,6 +141,7 @@ import org.slf4j.LoggerFactory;
  * @author Laurent Garnier - Change widget id coding to support any number of widgets in frame/page
  * @author Mark Herwege - Add support for nested sitemaps
  * @author Mark Herwege - Add support for confirmation dialog for commands
+ * @author Kai Kreuzer - Ignore transformations in item labels
  */
 @NonNullByDefault
 @Component(immediate = true, configurationPid = "org.openhab.sitemap", //
@@ -165,9 +166,13 @@ public class ItemUIRegistryImpl implements ItemUIRegistry, RegistryChangeListene
     private static final String DEFAULT_COMMAND_CONFIRM_MESSAGE_I18N_KEY = "system.config.sitemap.commandConfirmDialogMessage.default";
     protected static final String DEFAULT_COMMAND_CONFIRM_MESSAGE = "Are you sure?";
 
+    private static final int MAX_ITEMS_WARNED_FOR_LABEL_TRANSFORMATION = 1000;
+
     private final Logger logger = LoggerFactory.getLogger(ItemUIRegistryImpl.class);
 
     protected final Set<ItemUIProvider> itemUIProviders = new HashSet<>();
+
+    private final Set<String> itemsWarnedForLabelTransformation = ConcurrentHashMap.newKeySet();
 
     private final ItemRegistry itemRegistry;
     private final MetadataRegistry metadataRegistry;
@@ -221,6 +226,7 @@ public class ItemUIRegistryImpl implements ItemUIRegistry, RegistryChangeListene
         nestedSitemapWidgetsCache.clear();
         defaultNestedSitemapWidgetsCache.clear();
         nestedSitemapOrigin.clear();
+        itemsWarnedForLabelTransformation.clear();
         sitemapRegistry.removeRegistryChangeListener(this);
     }
 
@@ -527,7 +533,7 @@ public class ItemUIRegistryImpl implements ItemUIRegistry, RegistryChangeListene
 
         // If no item is associated, just transform the label
         if (itemName == null || itemName.isBlank()) {
-            return transform(label, null);
+            return transformLabel(label);
         }
 
         // If no format pattern is defined, we don't want to display any value
@@ -555,10 +561,13 @@ public class ItemUIRegistryImpl implements ItemUIRegistry, RegistryChangeListene
         @Nullable
         StateDescription stateDescription = item != null ? item.getStateDescription() : null;
 
-        // Handle specific pattern requirements
+        // Handle specific pattern requirements of a defined state, as an undefined state is not formatted. Only the
+        // format part counts: a %d in the function of a transformation, e.g. MAP(status%d.map):%s, is not a format.
         String effectivePattern = formatPattern;
-        if (effectivePattern.contains("%d")) {
-            if (!(state instanceof UnDefType) && !(state instanceof Number) && item != null) {
+        int formatStart = getFormatStart(formatPattern);
+        String format = formatPattern.substring(formatStart);
+        if (!(state instanceof UnDefType) && format.contains("%d")) {
+            if (!(state instanceof Number) && item != null) {
                 // States which do not provide a Number will be converted to DecimalType.
                 // e.g.: GroupItem can provide a count of items matching the active state
                 // for some group functions.
@@ -570,11 +579,11 @@ public class ItemUIRegistryImpl implements ItemUIRegistry, RegistryChangeListene
 
             // for fraction digits in state we don't want to risk format exceptions,
             // so treat everything as floats:
-            effectivePattern = effectivePattern.replace("%d", "%.0f");
+            effectivePattern = formatPattern.substring(0, formatStart) + format.replace("%d", "%.0f");
         }
 
         // Determine the display value
-        String value = getDisplayValue(itemName, label, effectivePattern, state,
+        String value = getDisplayValue(itemName, effectivePattern, state,
                 stateDescription != null ? stateDescription.getOptions() : Collections.emptyList());
 
         // Build the final label by combining the base label and the formatted value
@@ -590,12 +599,13 @@ public class ItemUIRegistryImpl implements ItemUIRegistry, RegistryChangeListene
         return stripPatternFromLabel(label) + " [" + (value != null ? value : "-") + "]";
     }
 
-    private String getDisplayValue(String itemName, String label, String pattern, State state,
-            List<StateOption> options) {
+    private String getDisplayValue(String itemName, String pattern, State state, List<StateOption> options) {
         if (state instanceof UnDefType) {
             Matcher matcher = EXTRACT_TRANSFORM_FUNCTION_PATTERN.matcher(pattern);
             if (matcher.find()) {
-                return transform(label, "-");
+                // The transformation gets the undefined state itself, e.g. NULL, as for the display state of the item,
+                // so that a map can have an entry for it. The format part of the pattern, e.g. %.1f, may not accept it.
+                return transform(matcher, pattern, state.toString(), "-");
             }
             return formatUndefined(pattern);
         }
@@ -651,10 +661,13 @@ public class ItemUIRegistryImpl implements ItemUIRegistry, RegistryChangeListene
             }
 
             // remove last part of pattern, after unit, if it exists, as this is not valid and creates problems with
-            // updates
+            // updates. For a transformation, only the format part is cut, since a % in the script can look like a
+            // format.
             if (item instanceof NumberItem numberItem && numberItem.getDimension() != null) {
+                int formatStart = getFormatStart(pattern);
                 Matcher m = FORMAT_PATTERN.matcher(pattern);
-                int matcherEnd = 0;
+                m.region(formatStart, pattern.length());
+                int matcherEnd = formatStart;
                 if (m.find() && m.group(1) == null) {
                     matcherEnd = m.end();
                 }
@@ -678,6 +691,15 @@ public class ItemUIRegistryImpl implements ItemUIRegistry, RegistryChangeListene
         }
 
         return pattern;
+    }
+
+    /*
+     * Returns where the format part of the pattern starts: after the transformation, if there is one, e.g. at %s in
+     * MAP(en.map):%s. A % in the function of a transformation can look like a format.
+     */
+    private static int getFormatStart(String pattern) {
+        Matcher transformation = EXTRACT_TRANSFORM_FUNCTION_PATTERN.matcher(pattern);
+        return transformation.find() ? transformation.start(3) : 0;
     }
 
     private @Nullable String getFormatPattern(@Nullable String label) {
@@ -711,7 +733,19 @@ public class ItemUIRegistryImpl implements ItemUIRegistry, RegistryChangeListene
                 // if there is no item ui provider saying anything, simply use the name as a label
                 if (label != null) {
                     source = WidgetLabelSource.ITEM_LABEL;
-                } else {
+                    // Unlike a widget label, an item label is not written by the sitemap author and can hold text
+                    // chosen by others, e.g. the name a discovered device announces. A transformation can run a
+                    // script, so it is only accepted from the widget label or the state description of the item.
+                    if (isTransformationPattern(getFormatPattern(label))) {
+                        warnTransformationInItemLabel(itemName);
+                        label = stripPatternFromLabel(label);
+                        if (label.isEmpty()) {
+                            // nothing is left of the item label, so it is treated like a missing one
+                            label = null;
+                        }
+                    }
+                }
+                if (label == null) {
                     label = itemName;
                     source = WidgetLabelSource.ITEM_NAME;
                 }
@@ -719,6 +753,27 @@ public class ItemUIRegistryImpl implements ItemUIRegistry, RegistryChangeListene
         }
         // use an empty string, if no label could be found
         return new WidgetLabelWithSource(label != null ? label : "", source);
+    }
+
+    private boolean isTransformationPattern(@Nullable String formatPattern) {
+        if (formatPattern == null) {
+            return false;
+        }
+        // getDisplayValue() removes the unit placeholder before it formats a DecimalType state, which can turn the
+        // remaining pattern into a transformation
+        String pattern = formatPattern.replace(UnitUtils.UNIT_PLACEHOLDER, "");
+        return EXTRACT_TRANSFORM_FUNCTION_PATTERN.matcher(pattern).find();
+    }
+
+    private void warnTransformationInItemLabel(String itemName) {
+        // Labels are resolved several times for each widget on every sitemap read, so each item is reported once.
+        // The label is not logged, as it can come from a device.
+        if (itemsWarnedForLabelTransformation.size() < MAX_ITEMS_WARNED_FOR_LABEL_TRANSFORMATION
+                && itemsWarnedForLabelTransformation.add(itemName)) {
+            logger.warn(
+                    "Ignoring the transformation in the label of item '{}' on sitemaps. Move it to the pattern of the item's state description or to the label of the sitemap widget.",
+                    itemName);
+        }
     }
 
     /**
@@ -745,36 +800,43 @@ public class ItemUIRegistryImpl implements ItemUIRegistry, RegistryChangeListene
      * check if there is a status value being displayed on the right side of the
      * label (the right side is signified by being enclosed in square brackets [].
      * If so, check if the value starts with the call to a transformation service
-     * (e.g. "[MAP(en.map):%s]") and execute the transformation in this case.
-     * If the value does not start with the call to a transformation service,
-     * we return the label with the mapped option value if provided (not null).
+     * (e.g. "[MAP(en.map):%s]") and execute the transformation in this case:
+     * its result replaces the part in brackets.
+     * Otherwise, the label is returned unchanged.
      */
-    private String transform(String label, @Nullable String transformFailbackValue) {
+    private String transformLabel(String label) {
         String formatPattern = getFormatPattern(label);
         if (formatPattern != null) {
             Matcher matcher = EXTRACT_TRANSFORM_FUNCTION_PATTERN.matcher(formatPattern);
             if (matcher.find()) {
-                String type = matcher.group(1);
-                String function = matcher.group(2);
                 String value = matcher.group(3);
-                String failbackValue = transformFailbackValue != null ? transformFailbackValue : value;
-                try {
-                    String transformationResult = ItemDisplayStateUtil.transform(type, function, value);
-                    if (transformationResult != null) {
-                        return transformationResult;
-                    } else {
-                        logger.warn("Transformation of type {} did not return a valid result", type);
-                        return failbackValue;
-                    }
-                } catch (TransformationException e) {
-                    Throwable cause = e.getCause();
-                    logger.warn("Failed transforming the value '{}' with pattern '{}': {}", value, formatPattern,
-                            cause instanceof ScriptException ? cause.getMessage() : e.getMessage());
-                    return failbackValue;
-                }
+                return insertValueIntoLabel(label, transform(matcher, formatPattern, value, value));
             }
         }
         return label;
+    }
+
+    /*
+     * Executes the transformation that the matcher found in the pattern on the given value. The failback value is
+     * returned if the transformation fails or has no result.
+     */
+    private String transform(Matcher transformation, String pattern, String value, String failbackValue) {
+        String type = transformation.group(1);
+        String function = transformation.group(2);
+        try {
+            String transformationResult = ItemDisplayStateUtil.transform(type, function, value);
+            if (transformationResult != null) {
+                return transformationResult;
+            } else {
+                logger.warn("Transformation of type {} did not return a valid result", type);
+                return failbackValue;
+            }
+        } catch (TransformationException e) {
+            Throwable cause = e.getCause();
+            logger.warn("Failed transforming the value '{}' with pattern '{}': {}", value, pattern,
+                    cause instanceof ScriptException ? cause.getMessage() : e.getMessage());
+            return failbackValue;
+        }
     }
 
     @Override
@@ -1928,6 +1990,10 @@ public class ItemUIRegistryImpl implements ItemUIRegistry, RegistryChangeListene
                 // we require the item to define a dimension, otherwise no unit will be reported to the UIs.
                 if (item instanceof NumberItem numberItem && numberItem.getDimension() != null) {
                     String pattern = getFormatPattern(w);
+                    if (pattern != null) {
+                        // Takes the unit from the format part, since the rest of a transformation can contain a script.
+                        pattern = ItemDisplayStateUtil.withoutTransformation(pattern);
+                    }
                     if (pattern == null || pattern.isBlank()) {
                         // if no Label was assigned to the Widget we fallback to the items unit
                         return numberItem.getUnitSymbol();

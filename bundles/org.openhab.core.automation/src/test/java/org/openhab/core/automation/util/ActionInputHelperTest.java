@@ -49,7 +49,9 @@ import org.openhab.core.i18n.UnitProvider;
 import org.openhab.core.internal.i18n.I18nProviderImpl;
 import org.openhab.core.library.types.DecimalType;
 import org.openhab.core.library.types.QuantityType;
+import org.openhab.core.library.unit.ImperialUnits;
 import org.openhab.core.library.unit.SIUnits;
+import org.openhab.core.library.unit.Units;
 
 /**
  * @author Laurent Garnier - Initial contribution
@@ -388,6 +390,37 @@ public class ActionInputHelperTest {
         assertThat(helper.mapSerializedInputToActionInput(input, "19.7"), is(val));
         assertThat(helper.mapSerializedInputToActionInput(input, "19.7 °C"), is(val));
         assertThrows(IllegalArgumentException.class, () -> helper.mapSerializedInputToActionInput(input, "19.7 XXX"));
+    }
+
+    @Test
+    public void testMapSerializedInputToActionInputWhenQuantityTypeHasCompatibleUnit() {
+        Input input = buildInput("QuantityType<Temperature>");
+        assertThat(helper.mapSerializedInputToActionInput(input, "67.46 °F"),
+                is(new QuantityType<>(67.46, ImperialUnits.FAHRENHEIT)));
+        assertThat(helper.mapSerializedInputToActionInput(input, "292.85 K"),
+                is(new QuantityType<>(292.85, Units.KELVIN)));
+    }
+
+    @Test
+    public void testMapSerializedInputToActionInputWhenQuantityTypeHasIncompatibleUnit() {
+        Input input = buildInput("QuantityType<Temperature>");
+        assertThrows(IllegalArgumentException.class, () -> helper.mapSerializedInputToActionInput(input, "19.7 m"));
+        assertThrows(IllegalArgumentException.class, () -> helper.mapSerializedInputToActionInput(input, "1 m/ppb^30"));
+        assertThrows(IllegalArgumentException.class, () -> helper.mapSerializedInputToActionInput(input, "19.7 %"));
+    }
+
+    @Test
+    public void testMapSerializedInputToActionInputWhenQuantityTypeIsTooLong() {
+        Input input = buildInput("QuantityType<Temperature>");
+        String atLimit = "1" + "0".repeat(9_999);
+        QuantityType<?> result = (QuantityType<?>) helper.mapSerializedInputToActionInput(input, atLimit);
+        assertEquals(new BigDecimal(atLimit), result.toBigDecimal());
+        assertEquals(SIUnits.CELSIUS, result.getUnit());
+        assertThrows(IllegalArgumentException.class,
+                () -> helper.mapSerializedInputToActionInput(input, "1".repeat(10_001)));
+        assertThrows(IllegalArgumentException.class,
+                () -> helper.mapSerializedInputToActionInput(input, "1".repeat(1_000_000) + " °C"));
+        assertThrows(IllegalArgumentException.class, () -> helper.mapSerializedInputToActionInput(input, "1E20000000"));
     }
 
     @Test

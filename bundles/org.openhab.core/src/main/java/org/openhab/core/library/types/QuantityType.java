@@ -46,6 +46,7 @@ import javax.measure.quantity.Dimensionless;
 import org.eclipse.jdt.annotation.NonNullByDefault;
 import org.eclipse.jdt.annotation.Nullable;
 import org.openhab.core.internal.library.unit.UnitInitializer;
+import org.openhab.core.internal.library.unit.UnitSizeLimits;
 import org.openhab.core.items.events.ItemStateEvent;
 import org.openhab.core.library.unit.CurrencyUnits;
 import org.openhab.core.library.unit.ImperialUnits;
@@ -154,8 +155,10 @@ public class QuantityType<T extends Quantity<T>> extends Number
      * The English locale is used to determine (decimal/grouping) separator characters.
      *
      * @param value the non null value representing a quantity with an optional unit.
-     * @throws NumberFormatException when a quantity without a unit could not be parsed
-     * @throws IllegalArgumentException when a quantity with a unit could not be parsed
+     * @throws NumberFormatException when a quantity without a unit could not be parsed, or when the value or the number
+     *             written without exponent would be longer than 10,000 characters
+     * @throws IllegalArgumentException when a quantity with a unit could not be parsed, or when the unit is longer
+     *             than 100 characters or its exponents add up to more than 32
      */
     public QuantityType(String value) {
         this(value, Locale.ENGLISH);
@@ -167,11 +170,14 @@ public class QuantityType<T extends Quantity<T>> extends Number
      *
      * @param value the non null value representing a quantity with an optional unit.
      * @param locale the locale used to determine (decimal/grouping) separator characters.
-     * @throws NumberFormatException when a quantity without a unit could not be parsed
-     * @throws IllegalArgumentException when a quantity with a unit could not be parsed
+     * @throws NumberFormatException when a quantity without a unit could not be parsed, or when the value or the number
+     *             written without exponent would be longer than 10,000 characters
+     * @throws IllegalArgumentException when a quantity with a unit could not be parsed, or when the unit is longer
+     *             than 100 characters or its exponents add up to more than 32
      */
     @SuppressWarnings("unchecked")
     public QuantityType(String value, Locale locale) {
+        DecimalType.validateLength(value);
         String[] constituents = UNIT_PATTERN.split(value);
 
         if (constituents.length > 0) {
@@ -187,21 +193,25 @@ public class QuantityType<T extends Quantity<T>> extends Number
             if (parsedValue == null || position.getErrorIndex() != -1 || position.getIndex() < value.length()) {
                 throw new NumberFormatException("Invalid BigDecimal value: " + value);
             }
-            quantity = (Quantity<T>) Quantities.getQuantity(parsedValue, AbstractUnit.ONE, Scale.RELATIVE);
+            quantity = (Quantity<T>) Quantities.getQuantity(DecimalType.validateLength(parsedValue), AbstractUnit.ONE,
+                    Scale.RELATIVE);
         } else {
             SimpleUnitFormat unitFormat = SimpleUnitFormat.getInstance();
             NumberDelimiterQuantityFormat quantityFormat = new NumberDelimiterQuantityFormat.Builder()
                     .setNumberFormat(NumberFormat.getInstance(locale)).setUnitFormat(unitFormat)
                     .setLocaleSensitive(true).build();
             ParsePosition position = new ParsePosition(0);
+            UnitSizeLimits.checkUnitString(formatted.substring(formatted.indexOf(' ') + 1));
             try {
                 Quantity<T> absoluteQuantity = (Quantity<T>) quantityFormat.parse(formatted, position);
-                Unit<T> unit = absoluteQuantity.getUnit();
+                Unit<T> unit = UnitSizeLimits.checkUnit(absoluteQuantity.getUnit());
                 if (position.getErrorIndex() != -1 || (position.getIndex() < value.length())) {
                     // The position is now at the end of the parsed number. Because it does not always fully
                     // parse the whole number, an exception is thrown if the remaining string cannot be
                     // parsed to a unit that equals the parsed unit.
-                    if (!unit.equals(unitFormat.parse(value.substring(position.getIndex()).trim()))) {
+                    String remainder = value.substring(position.getIndex()).trim();
+                    UnitSizeLimits.checkUnitString(remainder);
+                    if (!unit.equals(unitFormat.parse(remainder))) {
                         throw new IllegalArgumentException("Invalid Quantity value: " + value);
                     }
                 }
@@ -218,16 +228,32 @@ public class QuantityType<T extends Quantity<T>> extends Number
      *
      * @param value the non null measurement value.
      * @param unit the non null measurement unit.
+     * @throws NumberFormatException when the value written without exponent would be longer than 10,000 characters
      */
     public QuantityType(Number value, Unit<T> unit) {
+        quantity = (Quantity<T>) Quantities.getQuantity(DecimalType.validateLength(asBigDecimal(value)), unit,
+                Scale.RELATIVE);
+    }
+
+    /**
+     * Creates a {@link QuantityType} from a value derived inside this package, e.g. by a unit conversion. Unlike the
+     * public constructors, it does not apply {@link DecimalType#MAX_LENGTH}, which only bounds external input.
+     *
+     * @param value the derived value
+     * @param unit the unit
+     * @return a new {@link QuantityType}
+     */
+    static <T extends Quantity<T>> QuantityType<T> derived(Number value, Unit<T> unit) {
+        return new QuantityType<>(Quantities.getQuantity(asBigDecimal(value), unit, Scale.RELATIVE));
+    }
+
+    private static BigDecimal asBigDecimal(Number value) {
         // Avoid scientific notation for double
-        BigDecimal bd;
         if (value instanceof BigDecimal decimal) {
-            bd = decimal;
+            return decimal;
         } else {
-            bd = new BigDecimal(value.toString());
+            return new BigDecimal(value.toString());
         }
-        quantity = (Quantity<T>) Quantities.getQuantity(bd, unit, Scale.RELATIVE);
     }
 
     /**
@@ -260,8 +286,10 @@ public class QuantityType<T extends Quantity<T>> extends Number
      *
      * @param value the non null value representing a quantity with an optional unit
      * @return a new {@link QuantityType}
-     * @throws NumberFormatException when a quantity without a unit could not be parsed
-     * @throws IllegalArgumentException when a quantity with a unit could not be parsed
+     * @throws NumberFormatException when a quantity without a unit could not be parsed, or when the value or the number
+     *             written without exponent would be longer than 10,000 characters
+     * @throws IllegalArgumentException when a quantity with a unit could not be parsed, or when the unit is longer
+     *             than 100 characters or its exponents add up to more than 32
      */
     public static QuantityType<? extends Quantity<?>> valueOf(String value) {
         return new QuantityType<>(value);
@@ -333,7 +361,7 @@ public class QuantityType<T extends Quantity<T>> extends Number
                 UnitConverter uc = getUnit().getConverterToAny(targetUnit);
                 Quantity<?> result = Quantities.getQuantity(uc.convert(quantity.getValue()), targetUnit);
 
-                return new QuantityType<>(result.getValue(), (Unit<T>) targetUnit);
+                return derived(result.getValue(), (Unit<T>) targetUnit);
             } catch (UnconvertibleException | IncommensurableException e) {
                 LOGGER.debug("Unable to convert unit from {} to {}", getUnit(), targetUnit);
                 return null;
@@ -344,7 +372,7 @@ public class QuantityType<T extends Quantity<T>> extends Number
 
     @SuppressWarnings("unchecked")
     public @Nullable QuantityType<T> toUnit(String targetUnit) {
-        Unit<T> unit = (Unit<T>) AbstractUnit.parse(targetUnit);
+        Unit<T> unit = (Unit<T>) parseUnit(targetUnit);
         if (unit != null) {
             return toUnit(unit);
         }
@@ -384,7 +412,7 @@ public class QuantityType<T extends Quantity<T>> extends Number
     }
 
     public @Nullable QuantityType<?> toInvertibleUnit(String targetUnit) {
-        Unit<?> unit = AbstractUnit.parse(targetUnit);
+        Unit<?> unit = parseUnit(targetUnit);
         if (unit != null) {
             return toInvertibleUnit(unit);
         }
@@ -412,16 +440,22 @@ public class QuantityType<T extends Quantity<T>> extends Number
         }
         Quantity<?> result = quantity.to(targetUnit);
 
-        return new QuantityType<>(result.getValue(), targetUnit);
+        return derived(result.getValue(), targetUnit);
     }
 
     public @Nullable QuantityType<T> toUnitRelative(String targetUnit) {
-        Unit<T> unit = (Unit<T>) AbstractUnit.parse(targetUnit);
+        Unit<T> unit = (Unit<T>) parseUnit(targetUnit);
         if (unit != null) {
             return toUnitRelative(unit);
         }
 
         return null;
+    }
+
+    private static @Nullable Unit<?> parseUnit(String unit) {
+        UnitSizeLimits.checkUnitString(unit);
+        Unit<?> parsedUnit = AbstractUnit.parse(unit);
+        return parsedUnit == null ? null : UnitSizeLimits.checkUnit(parsedUnit);
     }
 
     public BigDecimal toBigDecimal() {
@@ -613,17 +647,17 @@ public class QuantityType<T extends Quantity<T>> extends Number
             }
         } else if (target == HSBType.class) {
             return target.cast(new HSBType(DecimalType.ZERO, PercentType.ZERO,
-                    new PercentType(toBigDecimal().multiply(BIG_DECIMAL_HUNDRED))));
+                    PercentType.derived(toBigDecimal().multiply(BIG_DECIMAL_HUNDRED))));
         } else if (target == PercentType.class) {
             QuantityType<T> inPercent = toUnit(Units.PERCENT);
             if (inPercent == null) {
                 // incompatible unit
                 return null;
             } else {
-                return target.cast(new PercentType(inPercent.toBigDecimal()));
+                return target.cast(PercentType.derived(inPercent.toBigDecimal()));
             }
         } else if (target == DecimalType.class) {
-            return target.cast(new DecimalType(toBigDecimal()));
+            return target.cast(DecimalType.derived(toBigDecimal()));
         } else {
             return State.super.as(target);
         }

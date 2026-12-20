@@ -60,6 +60,7 @@ import org.openhab.core.items.dto.MetadataDTO;
 import org.openhab.core.items.events.ItemCommandEvent;
 import org.openhab.core.library.CoreItemFactory;
 import org.openhab.core.library.items.DimmerItem;
+import org.openhab.core.library.items.NumberItem;
 import org.openhab.core.library.items.StringItem;
 import org.openhab.core.library.items.SwitchItem;
 import org.openhab.core.library.types.OnOffType;
@@ -108,6 +109,7 @@ public class ItemResourceOSGiTest extends JavaOSGiTest {
     private @Mock @NonNullByDefault({}) UriBuilder uriBuilderMock;
     private @Mock @NonNullByDefault({}) UriInfo uriInfoMock;
     private @Mock @NonNullByDefault({}) Request request;
+    private @Mock @NonNullByDefault({}) SecurityContext securityContextMock;
 
     @BeforeEach
     public void beforeEach() {
@@ -142,7 +144,7 @@ public class ItemResourceOSGiTest extends JavaOSGiTest {
         item4.setLabel(ITEM_LABEL4);
 
         Response response = itemResource.getItems(uriInfoMock, httpHeadersMock, request, null, null, null, null, false,
-                false, null, false);
+                false, null, false, securityContextMock);
         assertThat(readItemLabelsFromResponse(response), hasItems(ITEM_LABEL4));
     }
 
@@ -151,7 +153,7 @@ public class ItemResourceOSGiTest extends JavaOSGiTest {
         item4.setLabel(ITEM_LABEL4);
 
         Response response = itemResource.getItemByName(uriInfoMock, httpHeadersMock, null, null, true, false,
-                ITEM_NAME4);
+                ITEM_NAME4, securityContextMock);
         assertThat(readItemLabelsFromResponse(response), hasItems(ITEM_LABEL4));
     }
 
@@ -169,6 +171,28 @@ public class ItemResourceOSGiTest extends JavaOSGiTest {
             try (Response response = itemResource.getPlainItemState(ITEM_NAME1)) {
                 assertEquals(Status.OK.getStatusCode(), response.getStatus());
                 assertEquals("ON", response.getEntity());
+            }
+        }, 15_000, 50);
+    }
+
+    @Test
+    public void shouldRejectNumberWithHugeExponent() {
+        managedItemProvider.add(new NumberItem("Number"));
+        SecurityContext securityContext = mock(SecurityContext.class);
+
+        for (String value : List.of("1E20000", "1E-20000", "1E20000000", "1E-300000000")) {
+            assertEquals(Status.BAD_REQUEST.getStatusCode(),
+                    itemResource.putItemStatePlain(null, null, "Number", value, null, securityContext).getStatus());
+            assertEquals(Status.BAD_REQUEST.getStatusCode(),
+                    itemResource.postItemCommandPlain(null, "Number", value, null, securityContext).getStatus());
+        }
+
+        assertEquals(Status.ACCEPTED.getStatusCode(),
+                itemResource.putItemStatePlain(null, null, "Number", "1.5E3", null, securityContext).getStatus());
+        waitForAssert(() -> {
+            try (Response response = itemResource.getPlainItemState("Number")) {
+                assertEquals(Status.OK.getStatusCode(), response.getStatus());
+                assertEquals("1500", response.getEntity());
             }
         }, 15_000, 50);
     }
@@ -214,30 +238,30 @@ public class ItemResourceOSGiTest extends JavaOSGiTest {
         item4.addTag("Tag4");
 
         Response response = itemResource.getItems(uriInfoMock, httpHeadersMock, request, null, null, "Tag1", null,
-                false, false, null, false);
+                false, false, null, false, securityContextMock);
         assertThat(readItemNamesFromResponse(response), hasItems(ITEM_NAME1, ITEM_NAME2));
 
         response = itemResource.getItems(uriInfoMock, httpHeadersMock, request, null, null, "Tag2", null, false, false,
-                null, false);
+                null, false, securityContextMock);
         assertThat(readItemNamesFromResponse(response), hasItems(ITEM_NAME2, ITEM_NAME3));
 
         response = itemResource.getItems(uriInfoMock, httpHeadersMock, request, null, null, "NotExistingTag", null,
-                false, false, null, false);
+                false, false, null, false, securityContextMock);
         assertThat(readItemNamesFromResponse(response), hasSize(0));
     }
 
     @Test
     public void shouldFilterItemsByType() throws Exception {
         Response response = itemResource.getItems(uriInfoMock, httpHeadersMock, request, null, CoreItemFactory.SWITCH,
-                null, null, false, false, null, false);
+                null, null, false, false, null, false, securityContextMock);
         assertThat(readItemNamesFromResponse(response), hasItems(ITEM_NAME1, ITEM_NAME2));
 
         response = itemResource.getItems(uriInfoMock, httpHeadersMock, request, null, CoreItemFactory.DIMMER, null,
-                null, false, false, null, false);
+                null, false, false, null, false, securityContextMock);
         assertThat(readItemNamesFromResponse(response), hasItems(ITEM_NAME3));
 
         response = itemResource.getItems(uriInfoMock, httpHeadersMock, request, null, CoreItemFactory.COLOR, null, null,
-                false, false, null, false);
+                false, false, null, false, securityContextMock);
         assertThat(readItemNamesFromResponse(response), hasSize(0));
     }
 
@@ -246,17 +270,17 @@ public class ItemResourceOSGiTest extends JavaOSGiTest {
         managedItemProvider.add(new SwitchItem("Switch"));
 
         Response response = itemResource.getItems(uriInfoMock, httpHeadersMock, request, null, null, "MyTag", null,
-                false, false, null, false);
+                false, false, null, false, securityContextMock);
         assertThat(readItemNamesFromResponse(response), hasSize(0));
 
         itemResource.addTag("Switch", "MyTag");
         response = itemResource.getItems(uriInfoMock, httpHeadersMock, request, null, null, "MyTag", null, false, false,
-                null, false);
+                null, false, securityContextMock);
         assertThat(readItemNamesFromResponse(response), hasSize(1));
 
         itemResource.removeTag("Switch", "MyTag");
         response = itemResource.getItems(uriInfoMock, httpHeadersMock, request, null, null, "MyTag", null, false, false,
-                null, false);
+                null, false, securityContextMock);
         assertThat(readItemNamesFromResponse(response), hasSize(0));
     }
 
@@ -265,7 +289,7 @@ public class ItemResourceOSGiTest extends JavaOSGiTest {
         managedItemProvider.add(new SwitchItem("Switch"));
         itemResource.addTag("Switch", "MyTag");
         Response response = itemResource.getItems(uriInfoMock, httpHeadersMock, request, null, null, "MyTag", null,
-                false, false, "type,name", false);
+                false, false, "type,name", false, securityContextMock);
 
         JsonElement result = JsonParser.parseString(toString(response.getEntity()));
         JsonElement expected = JsonParser.parseString("[{type: \"Switch\", name: \"Switch\"}]");
@@ -487,7 +511,7 @@ public class ItemResourceOSGiTest extends JavaOSGiTest {
 
         // do test
         Response response = itemResource.getSemanticItem(uriInfoMock, httpHeadersMock, null, itemName,
-                semanticClassName);
+                semanticClassName, securityContextMock);
         if (matcher != null) {
             assertThat(readItemNamesFromResponse(response), matcher);
         } else {

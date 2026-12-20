@@ -13,20 +13,26 @@
 package org.openhab.core.library.types;
 
 import static org.hamcrest.CoreMatchers.is;
+import static org.hamcrest.CoreMatchers.startsWith;
 import static org.hamcrest.MatcherAssert.assertThat;
 import static org.hamcrest.number.IsCloseTo.closeTo;
+import static org.hamcrest.number.OrderingComparison.lessThan;
 import static org.junit.jupiter.api.Assertions.*;
 import static org.openhab.core.library.unit.MetricPrefix.CENTI;
 
 import java.lang.reflect.InvocationTargetException;
 import java.math.BigDecimal;
 import java.text.DecimalFormatSymbols;
+import java.time.Duration;
+import java.util.List;
 import java.util.Locale;
 import java.util.stream.Stream;
 
+import javax.measure.Unit;
 import javax.measure.quantity.Dimensionless;
 import javax.measure.quantity.Energy;
 import javax.measure.quantity.Length;
+import javax.measure.quantity.Power;
 import javax.measure.quantity.Pressure;
 import javax.measure.quantity.Speed;
 import javax.measure.quantity.Temperature;
@@ -37,8 +43,10 @@ import org.eclipse.jdt.annotation.Nullable;
 import org.junit.jupiter.api.AfterAll;
 import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.Timeout;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.MethodSource;
+import org.junit.jupiter.params.provider.ValueSource;
 import org.openhab.core.library.dimension.DataAmount;
 import org.openhab.core.library.dimension.DataTransferRate;
 import org.openhab.core.library.dimension.Density;
@@ -50,6 +58,7 @@ import org.openhab.core.library.unit.SIUnits;
 import org.openhab.core.library.unit.Units;
 import org.openhab.core.types.util.UnitUtils;
 
+import tech.units.indriya.AbstractUnit;
 import tech.units.indriya.unit.UnitDimension;
 
 /**
@@ -96,6 +105,62 @@ public class QuantityTypeTest {
         assertEquals(UnitDimension.NONE, dt0.getUnit().getDimension());
         dt0 = new QuantityType<>("2rad");
         assertEquals(UnitDimension.NONE, dt0.getUnit().getDimension());
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = { "1 K*Qrad^5000", "1 K*Qrad^7000", "1 m/ppb^6500", "1 K*Qrad^33", "1 K·Qrad^-33",
+            "1 K/qrad^33", "1 K*Qrad**33", "1 K*Qrad³³", "1 K*Qrad²²²", "1 K*Qrad^2147483649", "1 K*Qrad^1:33",
+            "1 K*(Qrad³)^30", "1 K*((Qrad³)³)^4", "1 K/(qrad²)^16", "1 K*Qrad^4^4^4", "1 K*Qrad^4*10^4*10^4",
+            "1 K*Qrad^1000*1^10", "1 K*Qrad^32", "1 K*(Qrad*Qsr)^-17" })
+    @Timeout(10)
+    public void testUnitExponentsTooLarge(String value) {
+        IllegalArgumentException e = assertThrows(IllegalArgumentException.class, () -> new QuantityType<>(value));
+        assertThat(e.getMessage(), startsWith("Unit exponent"));
+    }
+
+    @Test
+    @Timeout(10)
+    public void testUnitExponentsWithinLimits() {
+        QuantityType<?> converted = new QuantityType<>("1 K*Qrad^31").toUnit(Units.KELVIN);
+        assertNotNull(converted);
+        assertEquals(0, BigDecimal.TEN.pow(930).compareTo(converted.toBigDecimal()));
+        converted = new QuantityType<>("1 (qrad²)^16").toUnit(Units.ONE);
+        assertNotNull(converted);
+        assertEquals(0, BigDecimal.ONE.movePointLeft(960).compareTo(converted.toBigDecimal()));
+        assertEquals(new QuantityType<>("1E90 K"), new QuantityType<>("1 K*Qrad³").toUnit(Units.KELVIN));
+        assertEquals(new QuantityType<>("1 m^32"), new QuantityType<>("1 m³²"));
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = { "1 m^-1", "1 kg·m/s²", "1 m³/h", "1 W/m²", "1 W/(m²·K)", "1 °C", "1 °F", "1 µg/m³",
+            "1 dBm", "1 kWh", "1 m**2", "1 Gbit/s", "1 l/min", "1 mm/h", "1 kg/m³", "1 kWh/m²", "1 J/(kg·K)" })
+    public void testValidUnits(String value) {
+        assertDoesNotThrow(() -> new QuantityType<>(value));
+    }
+
+    @Test
+    @Timeout(10)
+    public void testUnitTooLong() {
+        String longUnit = "1 K*rad" + "*999999999/999999998".repeat(190) + "^29";
+        IllegalArgumentException e = assertThrows(IllegalArgumentException.class, () -> new QuantityType<>(longUnit));
+        assertThat(e.getMessage(), startsWith("Unit is too long"));
+        e = assertThrows(IllegalArgumentException.class, () -> new QuantityType<>("1 m" + "*10".repeat(34)));
+        assertThat(e.getMessage(), startsWith("Unit is too long"));
+
+        assertEquals(new QuantityType<>("1E33 m"), new QuantityType<>("1 m" + "*10".repeat(33)));
+    }
+
+    @Test
+    @Timeout(10)
+    public void testToUnitStringLimits() {
+        QuantityType<Temperature> temperature = new QuantityType<>("1 K");
+        assertThrows(IllegalArgumentException.class, () -> temperature.toUnit("K*Qrad^5000"));
+        assertThrows(IllegalArgumentException.class, () -> temperature.toUnit("K*(Qrad^30)^30"));
+        assertThrows(IllegalArgumentException.class, () -> temperature.toUnit("K*Qrad" + "*10".repeat(33)));
+        assertThrows(IllegalArgumentException.class, () -> temperature.toInvertibleUnit("K*Qrad^5000"));
+        assertThrows(IllegalArgumentException.class, () -> temperature.toUnitRelative("K*Qrad^5000"));
+
+        assertEquals(new QuantityType<>("1E-30 K*Qrad"), temperature.toUnit("K*Qrad"));
     }
 
     @ParameterizedTest
@@ -169,6 +234,104 @@ public class QuantityTypeTest {
         new QuantityType<>("1 Ω·m");
         new QuantityType<>("1.5E2Ω·m");
         QuantityType.valueOf("2m");
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = { "1E20000000", "1E-20000000", "-1E20000000", "1E10000", "1E-9999" })
+    public void testHugeExponentIsRejected(String value) {
+        // without the bound, Indriya expands a huge positive exponent to an integer, which takes a long time
+        assertTimeoutPreemptively(Duration.ofSeconds(10), () -> {
+            assertThrows(NumberFormatException.class, () -> new QuantityType<>(value));
+            assertThrows(NumberFormatException.class, () -> QuantityType.valueOf(value));
+            assertThrows(NumberFormatException.class, () -> new QuantityType<>(value, Locale.GERMANY));
+            assertThrows(NumberFormatException.class, () -> new QuantityType<>(new BigDecimal(value), Units.WATT));
+        });
+    }
+
+    @Test
+    public void testTooLongNumberIsRejected() {
+        assertThrows(NumberFormatException.class, () -> new QuantityType<>("1".repeat(DecimalType.MAX_LENGTH + 1)));
+        assertThrows(NumberFormatException.class,
+                () -> new QuantityType<>("0." + "1".repeat(DecimalType.MAX_LENGTH) + " W"));
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = { "1E9999", "1E-9998", "1.5E3", "1E-10" })
+    public void testNumberUpToMaxLengthIsAccepted(String value) {
+        QuantityType<?> quantity = QuantityType.valueOf(value);
+        assertEquals(0, new BigDecimal(value).compareTo(quantity.toBigDecimal()));
+        assertEquals(quantity, QuantityType.valueOf(quantity.toFullString()));
+        assertEquals(0,
+                new BigDecimal(value).compareTo(new QuantityType<>(new BigDecimal(value), Units.WATT).toBigDecimal()));
+    }
+
+    @Test
+    public void testConversionsOfLargeValueAtMaxLength() {
+        BigDecimal value = new BigDecimal("1" + "0".repeat(DecimalType.MAX_LENGTH - 1));
+        QuantityType<Temperature> celsius = new QuantityType<>(value, SIUnits.CELSIUS);
+        QuantityType<Temperature> copy = new QuantityType<>(value, SIUnits.CELSIUS);
+
+        // the conversion to the system unit Kelvin, as used by equals and compareTo, adds 273.15
+        assertEquals(celsius, copy);
+        assertEquals(0, celsius.compareTo(copy));
+        // compareTo and equals compare double values, which cannot tell values this large apart
+        assertEquals(1, celsius.compareTo(new QuantityType<>(BigDecimal.ONE, SIUnits.CELSIUS)));
+
+        QuantityType<Temperature> kelvin = celsius.toUnit(Units.KELVIN);
+        assertNotNull(kelvin);
+        assertEquals(0, value.add(new BigDecimal("273.15")).compareTo(kelvin.toBigDecimal()));
+        QuantityType<Temperature> relative = celsius.toUnitRelative(Units.KELVIN);
+        assertNotNull(relative);
+        assertEquals(0, value.compareTo(relative.toBigDecimal()));
+
+        DecimalType decimal = celsius.as(DecimalType.class);
+        assertNotNull(decimal);
+        assertEquals(0, value.compareTo(decimal.toBigDecimal()));
+        assertEquals(0, value.compareTo(new DecimalType(kelvin).toBigDecimal().subtract(new BigDecimal("273.15"))));
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = { "1E9999", "-1E9998", "1E-9998", "-1E-9997" })
+    public void testConversionsOfValueAtMaxLengthStayShort(String value) {
+        QuantityType<Temperature> celsius = new QuantityType<>(new BigDecimal(value), SIUnits.CELSIUS);
+        for (Unit<Temperature> unit : List.of(Units.KELVIN, ImperialUnits.FAHRENHEIT, SIUnits.CELSIUS)) {
+            QuantityType<Temperature> converted = celsius.toUnit(unit);
+            assertNotNull(converted);
+            assertThat(converted.toFullString().length(), lessThan(DecimalType.MAX_LENGTH + 100));
+            QuantityType<Temperature> relative = celsius.toUnitRelative(unit);
+            assertNotNull(relative);
+            assertThat(relative.toFullString().length(), lessThan(DecimalType.MAX_LENGTH + 100));
+        }
+    }
+
+    @Test
+    public void testConversionsOfSmallValueAtMaxLength() {
+        // 1E-9998 has 10,000 characters without exponent; in kW it has 10,003
+        BigDecimal value = new BigDecimal("1E-" + (DecimalType.MAX_LENGTH - 2));
+        QuantityType<Power> watt = new QuantityType<>(value, Units.WATT);
+
+        assertEquals(watt, new QuantityType<>(value, Units.WATT));
+        QuantityType<Power> kilowatt = watt.toUnit(MetricPrefix.KILO(Units.WATT));
+        assertNotNull(kilowatt);
+        assertEquals(0, value.movePointLeft(3).compareTo(kilowatt.toBigDecimal()));
+        QuantityType<Power> relative = watt.toUnitRelative(MetricPrefix.KILO(Units.WATT));
+        assertNotNull(relative);
+        assertEquals(0, value.movePointLeft(3).compareTo(relative.toBigDecimal()));
+        assertEquals(watt, kilowatt);
+
+        // 0.111…1 with 9,998 decimals: 10,000 characters, but 10,001 in percent
+        BigDecimal fraction = new BigDecimal("0." + "1".repeat(DecimalType.MAX_LENGTH - 2));
+        QuantityType<Dimensionless> one = new QuantityType<>(fraction, AbstractUnit.ONE);
+        BigDecimal percent = fraction.multiply(BigDecimal.valueOf(100));
+        PercentType asPercent = one.as(PercentType.class);
+        assertNotNull(asPercent);
+        assertEquals(0, percent.compareTo(asPercent.toBigDecimal()));
+        HSBType asHsb = one.as(HSBType.class);
+        assertNotNull(asHsb);
+        assertEquals(0, percent.compareTo(asHsb.getBrightness().toBigDecimal()));
+        QuantityType<?> backToQuantity = asPercent.as(QuantityType.class);
+        assertNotNull(backToQuantity);
+        assertEquals(0, percent.compareTo(backToQuantity.toBigDecimal()));
     }
 
     @Test

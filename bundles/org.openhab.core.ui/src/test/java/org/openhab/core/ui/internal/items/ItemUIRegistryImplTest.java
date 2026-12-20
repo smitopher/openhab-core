@@ -28,15 +28,19 @@ import java.util.Objects;
 import java.util.Set;
 import java.util.TimeZone;
 
+import javax.measure.quantity.Length;
 import javax.measure.quantity.Temperature;
 
 import org.eclipse.jdt.annotation.NonNullByDefault;
 import org.eclipse.jdt.annotation.Nullable;
 import org.junit.jupiter.api.AfterAll;
+import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.extension.ExtendWith;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.EnumSource;
 import org.mockito.Mock;
 import org.mockito.junit.jupiter.MockitoExtension;
 import org.mockito.junit.jupiter.MockitoSettings;
@@ -95,6 +99,9 @@ import org.openhab.core.sitemap.Widget;
 import org.openhab.core.sitemap.internal.registry.SitemapFactoryImpl;
 import org.openhab.core.sitemap.registry.SitemapFactory;
 import org.openhab.core.sitemap.registry.SitemapRegistry;
+import org.openhab.core.transform.TransformationException;
+import org.openhab.core.transform.TransformationHelper;
+import org.openhab.core.transform.TransformationService;
 import org.openhab.core.types.CommandDescriptionBuilder;
 import org.openhab.core.types.CommandOption;
 import org.openhab.core.types.State;
@@ -105,12 +112,22 @@ import org.openhab.core.types.UnDefType;
 import org.openhab.core.types.util.UnitUtils;
 import org.openhab.core.ui.items.ItemUIProvider;
 import org.openhab.core.ui.items.ItemUIRegistry.WidgetLabelSource;
+import org.osgi.framework.BundleContext;
+import org.osgi.framework.ServiceReference;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
+
+import ch.qos.logback.classic.Level;
+import ch.qos.logback.classic.spi.ILoggingEvent;
+import ch.qos.logback.core.read.ListAppender;
 
 /**
  * @author Kai Kreuzer - Initial contribution
  * @author Laurent Garnier - Tests updated to consider multiple AND conditions + tests added for getVisiblity
  * @author Laurent Garnier - Tests added for getCategory
  * @author Mark Herwege - Implement sitemap registry
+ * @author Dan Cunningham - Tests for transformation patterns of Number items with a dimension
+ * @author Kai Kreuzer - Tests for transformations in item labels
  */
 @ExtendWith(MockitoExtension.class)
 @MockitoSettings(strictness = Strictness.LENIENT)
@@ -126,8 +143,11 @@ public class ItemUIRegistryImplTest {
     private static final String GROUP_ITEM_NAME = "GroupItem";
     private static final String SITEMAP_NAME = "Sitemap";
     private static final String DEFAULT_TIME_ZONE = "GMT-6";
+    private static final String TRANSFORMATION_TYPE = "TEST";
+    private static final String TRANSFORMATION_PATTERN = TRANSFORMATION_TYPE + "(echo %s):%s";
 
     private @NonNullByDefault({}) ItemUIRegistryImpl uiRegistry;
+    private @NonNullByDefault({}) TransformationHelper transformationHelper;
 
     private @Mock @NonNullByDefault({}) ItemRegistry registryMock;
     private @Mock @NonNullByDefault({}) MetadataRegistry metadataRegistryMock;
@@ -139,6 +159,9 @@ public class ItemUIRegistryImplTest {
     private @Mock @NonNullByDefault({}) Sitemap sitemapMock;
     private @Mock @NonNullByDefault({}) Widget widgetMock;
     private @Mock @NonNullByDefault({}) Item itemMock;
+    private @Mock @NonNullByDefault({}) BundleContext bundleContextMock;
+    private @Mock @NonNullByDefault({}) ServiceReference<TransformationService> transformationServiceRefMock;
+    private @Mock @NonNullByDefault({}) TransformationService transformationServiceMock;
 
     private @Mock @NonNullByDefault({}) GroupItem groupItemMock;
     private @Mock @NonNullByDefault({}) SwitchItem switchItemMock; // Will have Switch as default widget
@@ -188,6 +211,37 @@ public class ItemUIRegistryImplTest {
 
         setupSitemapFactoryMock();
         setupGroupItemMock();
+        setupTransformationService();
+    }
+
+    @AfterEach
+    public void tearDown() {
+        transformationHelper.deactivate();
+    }
+
+    private void setupTransformationService() throws TransformationException {
+        when(transformationServiceMock.transform(anyString(), anyString()))
+                .thenAnswer(invocation -> "transformed " + invocation.getArgument(1));
+        when(transformationServiceRefMock.getProperty(TransformationService.SERVICE_PROPERTY_NAME))
+                .thenReturn(TRANSFORMATION_TYPE);
+        when(bundleContextMock.getService(transformationServiceRefMock)).thenReturn(transformationServiceMock);
+        transformationHelper = new TransformationHelper(bundleContextMock);
+        transformationHelper.setTransformationService(transformationServiceRefMock);
+    }
+
+    /*
+     * Lets the transformation service map values like the MAP transformation without a default entry, which fails for
+     * a value that has no entry.
+     */
+    private void setupMap(Map<String, String> entries) throws TransformationException {
+        doAnswer(invocation -> {
+            String value = invocation.getArgument(1);
+            String target = entries.get(value);
+            if (target == null) {
+                throw new TransformationException("Target value not found in map for '" + value + "'");
+            }
+            return target;
+        }).when(transformationServiceMock).transform(anyString(), anyString());
     }
 
     private void setupSitemapFactoryMock() {
@@ -953,6 +1007,253 @@ public class ItemUIRegistryImplTest {
     }
 
     @Test
+    public void getLabelTransformationFromStateDescriptionWithNullState() throws TransformationException {
+        when(transformationServiceMock.transform(anyString(), anyString())).thenReturn(null);
+        when(itemMock.getLabel()).thenReturn("Memory");
+        when(itemMock.getState()).thenReturn(UnDefType.NULL);
+        when(itemMock.getStateDescription()).thenReturn(StateDescriptionFragmentBuilder.create()
+                .withPattern(TRANSFORMATION_PATTERN).build().toStateDescription());
+        assertEquals("Memory [-]", uiRegistry.getLabel(widgetMock));
+        verify(transformationServiceMock).transform(eq("echo %s"), anyString());
+    }
+
+    @Test
+    public void getLabelTransformationFromStateDescriptionWithUndefState() throws TransformationException {
+        when(transformationServiceMock.transform(anyString(), anyString())).thenReturn(null);
+        when(itemMock.getLabel()).thenReturn("Memory");
+        when(itemMock.getState()).thenReturn(UnDefType.UNDEF);
+        when(itemMock.getStateDescription()).thenReturn(StateDescriptionFragmentBuilder.create()
+                .withPattern(TRANSFORMATION_PATTERN).build().toStateDescription());
+        assertEquals("Memory [-]", uiRegistry.getLabel(widgetMock));
+        verify(transformationServiceMock).transform(eq("echo %s"), anyString());
+    }
+
+    @Test
+    public void getLabelTransformationResultFromStateDescriptionWithNullState() throws TransformationException {
+        when(transformationServiceMock.transform(eq("echo %s"), anyString())).thenReturn("unknown");
+        when(itemMock.getLabel()).thenReturn("Memory");
+        when(itemMock.getState()).thenReturn(UnDefType.NULL);
+        when(itemMock.getStateDescription()).thenReturn(StateDescriptionFragmentBuilder.create()
+                .withPattern(TRANSFORMATION_PATTERN).build().toStateDescription());
+        assertEquals("Memory [unknown]", uiRegistry.getLabel(widgetMock));
+    }
+
+    @ParameterizedTest
+    @EnumSource(UnDefType.class)
+    public void getLabelWidgetLabelTransformationOfUndefinedState(UnDefType state) throws TransformationException {
+        when(widgetMock.getLabel()).thenReturn("Memory [" + TRANSFORMATION_PATTERN + "]");
+        when(itemMock.getState()).thenReturn(state);
+
+        setupMap(Map.of(state.toString(), "n/a"));
+        assertEquals("Memory [n/a]", uiRegistry.getLabel(widgetMock));
+
+        setupMap(Map.of());
+        assertEquals("Memory [-]", uiRegistry.getLabel(widgetMock));
+
+        verify(transformationServiceMock, times(2)).transform("echo %s", state.toString());
+        verifyNoMoreInteractions(transformationServiceMock);
+    }
+
+    @ParameterizedTest
+    @EnumSource(UnDefType.class)
+    public void getLabelStateDescriptionTransformationOfUndefinedState(UnDefType state) throws TransformationException {
+        when(itemMock.getLabel()).thenReturn("Memory");
+        when(itemMock.getState()).thenReturn(state);
+        when(itemMock.getStateDescription()).thenReturn(StateDescriptionFragmentBuilder.create()
+                .withPattern(TRANSFORMATION_PATTERN).build().toStateDescription());
+
+        setupMap(Map.of(state.toString(), "n/a"));
+        assertEquals("Memory [n/a]", uiRegistry.getLabel(widgetMock));
+
+        setupMap(Map.of());
+        assertEquals("Memory [-]", uiRegistry.getLabel(widgetMock));
+
+        verify(transformationServiceMock, times(2)).transform("echo %s", state.toString());
+        verifyNoMoreInteractions(transformationServiceMock);
+    }
+
+    @ParameterizedTest
+    @EnumSource(UnDefType.class)
+    public void getLabelTransformationOfUndefinedStateGetsFunctionUnchanged(UnDefType state)
+            throws TransformationException {
+        when(widgetMock.getLabel()).thenReturn("Memory [" + TRANSFORMATION_TYPE + "(echo %d):%d]");
+        when(itemMock.getState()).thenReturn(state);
+
+        setupMap(Map.of(state.toString(), "n/a"));
+        assertEquals("Memory [n/a]", uiRegistry.getLabel(widgetMock));
+
+        verify(transformationServiceMock).transform("echo %d", state.toString());
+        verifyNoMoreInteractions(transformationServiceMock);
+    }
+
+    @Test
+    public void getLabelTransformationOfDefinedStateGetsFunctionUnchanged() throws TransformationException {
+        when(widgetMock.getLabel()).thenReturn("Memory [" + TRANSFORMATION_TYPE + "(echo %d):%d]");
+        when(itemMock.getState()).thenReturn(new DecimalType(12.6));
+
+        assertEquals("Memory [transformed 13]", uiRegistry.getLabel(widgetMock));
+
+        verify(transformationServiceMock).transform("echo %d", "13");
+        verifyNoMoreInteractions(transformationServiceMock);
+    }
+
+    @Test
+    public void getLabelWidgetLabelWithTransformationWithoutItem() throws TransformationException {
+        when(widgetMock.getItem()).thenReturn(null);
+        when(widgetMock.getLabel()).thenReturn("Memory [" + TRANSFORMATION_TYPE + "(echo %s):bar]");
+        assertEquals("Memory [transformed bar]", uiRegistry.getLabel(widgetMock));
+        verify(transformationServiceMock).transform("echo %s", "bar");
+
+        // the value of the pattern is shown if the transformation is not available
+        when(widgetMock.getLabel()).thenReturn("Memory [FOO(echo %s):bar]");
+        assertEquals("Memory [bar]", uiRegistry.getLabel(widgetMock));
+    }
+
+    @Test
+    public void getLabelWidgetLabelWithTransformation() throws TransformationException {
+        when(widgetMock.getLabel()).thenReturn("Memory [" + TRANSFORMATION_PATTERN + "]");
+        when(itemMock.getState()).thenReturn(new StringType("State"));
+        assertEquals("Memory [transformed State]", uiRegistry.getLabel(widgetMock));
+        assertEquals(TRANSFORMATION_PATTERN, uiRegistry.getFormatPattern(widgetMock));
+        assertEquals(WidgetLabelSource.SITEMAP_WIDGET, uiRegistry.getLabelSource(widgetMock));
+        verify(transformationServiceMock).transform("echo %s", "State");
+    }
+
+    @Test
+    public void getLabelItemLabelWithFormatPattern() {
+        when(itemMock.getLabel()).thenReturn("Memory [%s]");
+        when(itemMock.getState()).thenReturn(new StringType("State"));
+        assertEquals("Memory [State]", uiRegistry.getLabel(widgetMock));
+        assertEquals("%s", uiRegistry.getFormatPattern(widgetMock));
+        assertEquals(WidgetLabelSource.ITEM_LABEL, uiRegistry.getLabelSource(widgetMock));
+
+        when(itemMock.getLabel()).thenReturn("Temperature [%.1f °C]");
+        when(itemMock.getState()).thenReturn(new QuantityType<>("21.5 °C"));
+        assertEquals("Temperature [21" + SEP + "5 °C]", uiRegistry.getLabel(widgetMock));
+
+        when(itemMock.getLabel()).thenReturn("Temperature [%.1f " + UnitUtils.UNIT_PLACEHOLDER + "]");
+        assertEquals("Temperature [21" + SEP + "5 °C]", uiRegistry.getLabel(widgetMock));
+
+        when(itemMock.getLabel()).thenReturn("Level [%d %%]");
+        when(itemMock.getState()).thenReturn(new QuantityType<>("33 %"));
+        assertEquals("Level [33 %]", uiRegistry.getLabel(widgetMock));
+        verifyNoInteractions(transformationServiceMock);
+    }
+
+    @Test
+    public void getLabelItemLabelWithTransformationIsNotEvaluated() {
+        when(itemMock.getLabel()).thenReturn("Memory [" + TRANSFORMATION_PATTERN + "]");
+        when(itemMock.getState()).thenReturn(new StringType("State"));
+        assertEquals("Memory", uiRegistry.getLabel(widgetMock));
+        assertNull(uiRegistry.getFormatPattern(widgetMock));
+        assertEquals(WidgetLabelSource.ITEM_LABEL, uiRegistry.getLabelSource(widgetMock));
+
+        when(itemMock.getState()).thenReturn(UnDefType.NULL);
+        assertEquals("Memory", uiRegistry.getLabel(widgetMock));
+        verifyNoInteractions(transformationServiceMock);
+    }
+
+    @Test
+    public void getLabelItemLabelWithOnlyTransformationFallsBackToItemName() {
+        when(itemMock.getLabel()).thenReturn("[" + TRANSFORMATION_PATTERN + "]");
+        when(itemMock.getState()).thenReturn(new StringType("State"));
+        assertEquals(ITEM_NAME, uiRegistry.getLabel(widgetMock));
+        assertEquals(WidgetLabelSource.ITEM_NAME, uiRegistry.getLabelSource(widgetMock));
+        verifyNoInteractions(transformationServiceMock);
+    }
+
+    @Test
+    public void getLabelItemLabelWithTransformationAndUnitPlaceholderIsNotEvaluated() {
+        // The unit placeholder is removed for a DecimalType state, which would turn the pattern into a transformation
+        when(itemMock.getLabel())
+                .thenReturn("Memory [" + TRANSFORMATION_TYPE + "(echo %s)" + UnitUtils.UNIT_PLACEHOLDER + ":%s]");
+        when(itemMock.getState()).thenReturn(new DecimalType(11));
+        assertEquals("Memory", uiRegistry.getLabel(widgetMock));
+        assertNull(uiRegistry.getFormatPattern(widgetMock));
+        verifyNoInteractions(transformationServiceMock);
+    }
+
+    @Test
+    public void getLabelItemLabelWithTransformationUsesStateDescriptionPattern() {
+        when(itemMock.getLabel()).thenReturn("Memory [" + TRANSFORMATION_PATTERN + "]");
+        when(itemMock.getState()).thenReturn(new StringType("State"));
+        when(itemMock.getStateDescription())
+                .thenReturn(StateDescriptionFragmentBuilder.create().withPattern("<%s>").build().toStateDescription());
+        assertEquals("Memory [<State>]", uiRegistry.getLabel(widgetMock));
+        assertEquals("<%s>", uiRegistry.getFormatPattern(widgetMock));
+        verifyNoInteractions(transformationServiceMock);
+    }
+
+    @Test
+    public void getLabelItemLabelWithTransformationUsesStateDescriptionTransformation() throws TransformationException {
+        when(itemMock.getLabel()).thenReturn("Memory [" + TRANSFORMATION_TYPE + "(from label %s):%s]");
+        when(itemMock.getState()).thenReturn(new StringType("State"));
+        when(itemMock.getStateDescription()).thenReturn(StateDescriptionFragmentBuilder.create()
+                .withPattern(TRANSFORMATION_PATTERN).build().toStateDescription());
+        assertEquals("Memory [transformed State]", uiRegistry.getLabel(widgetMock));
+        assertEquals(TRANSFORMATION_PATTERN, uiRegistry.getFormatPattern(widgetMock));
+        verify(transformationServiceMock).transform("echo %s", "State");
+        verifyNoMoreInteractions(transformationServiceMock);
+    }
+
+    @Test
+    public void getLabelUIProviderLabelWithTransformationIsNotEvaluated() {
+        ItemUIProvider provider = mock(ItemUIProvider.class);
+        uiRegistry.addItemUIProvider(provider);
+        when(provider.getLabel(anyString())).thenReturn("Memory [" + TRANSFORMATION_PATTERN + "]");
+        when(itemMock.getState()).thenReturn(new StringType("State"));
+        assertEquals("Memory", uiRegistry.getLabel(widgetMock));
+        assertEquals(WidgetLabelSource.ITEM_LABEL, uiRegistry.getLabelSource(widgetMock));
+        verifyNoInteractions(transformationServiceMock);
+        uiRegistry.removeItemUIProvider(provider);
+    }
+
+    @Test
+    public void getLabelDynamicGroupChildWithTransformationInItemLabelIsNotEvaluated() throws Exception {
+        when(contactItemMock.getLabel()).thenReturn("Mango [" + TRANSFORMATION_PATTERN + "]");
+        when(contactItemMock.getState()).thenReturn(UnDefType.NULL);
+        when(registryMock.getItem("Mango")).thenReturn(contactItemMock);
+
+        Widget child = uiRegistry.getChildren(groupMock).stream().filter(w -> "Mango".equals(w.getItem())).findFirst()
+                .orElseThrow();
+        assertNull(child.getLabel());
+        assertEquals("Mango", uiRegistry.getLabel(child));
+        assertEquals(WidgetLabelSource.ITEM_LABEL, uiRegistry.getLabelSource(child));
+        verifyNoInteractions(transformationServiceMock);
+    }
+
+    @Test
+    public void getLabelReportsTransformationInItemLabelOncePerItem() throws Exception {
+        Item otherItem = mock(Item.class);
+        Widget otherWidget = mock(Widget.class);
+        when(itemMock.getLabel()).thenReturn("Memory [" + TRANSFORMATION_PATTERN + "]");
+        when(otherItem.getLabel()).thenReturn("Other [" + TRANSFORMATION_PATTERN + "]");
+        when(registryMock.getItem("Other")).thenReturn(otherItem);
+        when(otherWidget.getItem()).thenReturn("Other");
+
+        Logger logger = LoggerFactory.getLogger(ItemUIRegistryImpl.class);
+        ListAppender<ILoggingEvent> appender = new ListAppender<>();
+        appender.start();
+        ((ch.qos.logback.classic.Logger) logger).addAppender(appender);
+        try {
+            for (int i = 0; i < 3; i++) {
+                uiRegistry.getLabel(widgetMock);
+                uiRegistry.getLabel(otherWidget);
+            }
+        } finally {
+            ((ch.qos.logback.classic.Logger) logger).detachAppender(appender);
+        }
+
+        List<String> warnings = appender.list.stream().filter(event -> Level.WARN.equals(event.getLevel()))
+                .map(ILoggingEvent::getFormattedMessage).toList();
+        assertEquals(2, warnings.size(), warnings.toString());
+        assertThat(warnings.get(0), containsString("'" + ITEM_NAME + "'"));
+        assertThat(warnings.get(1), containsString("'Other'"));
+        // the label can come from a device, so it is not logged
+        assertTrue(warnings.stream().noneMatch(message -> message.contains("echo")), warnings.toString());
+    }
+
+    @Test
     public void getLabelColorLabelWithDecimalValue() {
         String testLabel = "Label [%.3f]";
 
@@ -1159,6 +1460,46 @@ public class ItemUIRegistryImplTest {
         String unit = uiRegistry.getUnitForWidget(widgetMock);
 
         assertThat(unit, is(equalTo("°C")));
+    }
+
+    @Test
+    public void getFormatPatternKeepsTransformationOfNumberItemWithDimension() throws Exception {
+        NumberItem item = mock(NumberItem.class);
+        when(registryMock.getItem(ITEM_NAME)).thenReturn(item);
+        doReturn(Length.class).when(item).getDimension();
+
+        when(widgetMock.getLabel()).thenReturn("Label [JS(|input % n + 1):%.1f m]");
+        assertThat(uiRegistry.getFormatPattern(widgetMock), is("JS(|input % n + 1):%.1f m"));
+
+        when(widgetMock.getLabel()).thenReturn("Label [%.1f m]");
+        assertThat(uiRegistry.getFormatPattern(widgetMock), is("%.1f m"));
+
+        when(widgetMock.getLabel()).thenReturn("Label [MAP(x.map):%.1f m extra]");
+        assertThat(uiRegistry.getFormatPattern(widgetMock), is("MAP(x.map):%.1f m"));
+
+        when(widgetMock.getLabel()).thenReturn("Label [JS(|input * 2):]");
+        assertThat(uiRegistry.getFormatPattern(widgetMock), is("JS(|input * 2):"));
+    }
+
+    @Test
+    public void getUnitForWidgetIgnoresTransformationScript() throws Exception {
+        NumberItem item = mock(NumberItem.class);
+        when(registryMock.getItem(ITEM_NAME)).thenReturn(item);
+        doReturn(Length.class).when(item).getDimension();
+        when(item.getUnitSymbol()).thenReturn("m");
+
+        when(widgetMock.getLabel())
+                .thenReturn("Label [DSL(|transform(\"MAP\", \"x.map\", input + \"?key=SECRET\")):%s]");
+        assertThat(uiRegistry.getUnitForWidget(widgetMock), is(nullValue()));
+
+        when(widgetMock.getLabel()).thenReturn("Label [JS(|input * 2):%.1f km]");
+        assertThat(uiRegistry.getUnitForWidget(widgetMock), is("km"));
+
+        // Without a label, the pattern comes from the state description.
+        when(widgetMock.getLabel()).thenReturn(null);
+        when(item.getStateDescription()).thenReturn(StateDescriptionFragmentBuilder.create()
+                .withPattern("JS(|input + 'token-SECRET'):%s").build().toStateDescription());
+        assertThat(uiRegistry.getUnitForWidget(widgetMock), is(nullValue()));
     }
 
     @Test

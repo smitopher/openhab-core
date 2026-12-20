@@ -61,6 +61,8 @@ import org.slf4j.LoggerFactory;
 public class ActionInputsHelper {
     private static final Pattern QUANTITY_TYPE_PATTERN = Pattern
             .compile("([a-z0-9]+\\.)*QuantityType<([a-z0-9]+\\.)*(?<dimension>[A-Z][a-zA-Z0-9]*)>");
+    // the maximum length of a number that DecimalType and QuantityType accept
+    private static final int MAX_NUMBER_LENGTH = 10_000;
 
     private final Logger logger = LoggerFactory.getLogger(ActionInputsHelper.class);
 
@@ -265,13 +267,19 @@ public class ActionInputsHelper {
                 // String value is accepted to instantiate few target types
                 if (matcher.matches()) {
                     // The string can contain either a simple decimal value without unit or a decimal value with
-                    // unit
-                    try {
-                        BigDecimal bigDecimal = new BigDecimal(valueString);
-                        return new QuantityType<>(bigDecimal, getDefaultUnit(matcher.group("dimension")));
-                    } catch (NumberFormatException e) {
-                        return new QuantityType<>(valueString);
+                    // unit.
+                    // Parsing a very long string as BigDecimal is slow, so leave rejecting it to QuantityType.
+                    if (valueString.length() <= MAX_NUMBER_LENGTH) {
+                        try {
+                            BigDecimal bigDecimal = new BigDecimal(valueString);
+                            return new QuantityType<>(bigDecimal, getDefaultUnit(matcher.group("dimension")));
+                        } catch (NumberFormatException e) {
+                            // not a plain number, so parse it with its unit
+                        }
                     }
+                    QuantityType<?> quantity = new QuantityType<>(valueString);
+                    checkDimension(quantity, matcher.group("dimension"));
+                    return quantity;
                 } else {
                     return switch (input.getType()) {
                         case "boolean", "java.lang.Boolean" -> Boolean.valueOf(valueString.toLowerCase());
@@ -329,6 +337,15 @@ public class ActionInputsHelper {
         } catch (IllegalArgumentException | DateTimeParseException e) {
             throw new IllegalArgumentException("Input parameter '" + input.getName() + "': converting value '"
                     + argument.toString() + "' into type " + input.getType() + " failed!");
+        }
+    }
+
+    private void checkDimension(QuantityType<?> quantity, String dimensionName) throws IllegalArgumentException {
+        Class<? extends Quantity<?>> dimension = UnitUtils.parseDimension(dimensionName);
+        if (dimension != null
+                && !quantity.getUnit().isCompatible(unitProvider.getUnit((Class<? extends Quantity>) dimension))) {
+            throw new IllegalArgumentException(
+                    "Unit " + quantity.getUnit() + " is not compatible with dimension " + dimensionName);
         }
     }
 

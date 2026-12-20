@@ -30,6 +30,7 @@ import org.eclipse.jdt.annotation.NonNullByDefault;
 import org.eclipse.jdt.annotation.Nullable;
 import org.eclipse.jetty.client.Request;
 import org.eclipse.jetty.http.HttpHeader;
+import org.openhab.core.io.rest.auth.AuthFilter;
 import org.openhab.core.library.types.StringType;
 import org.openhab.core.sitemap.Image;
 import org.openhab.core.sitemap.Sitemap;
@@ -37,6 +38,7 @@ import org.openhab.core.sitemap.Video;
 import org.openhab.core.sitemap.Widget;
 import org.openhab.core.sitemap.registry.SitemapRegistry;
 import org.openhab.core.types.State;
+import org.openhab.core.ui.internal.ServletAuthorization;
 import org.openhab.core.ui.items.ItemUIRegistry;
 import org.ops4j.pax.web.service.http.HttpService;
 import org.ops4j.pax.web.service.http.NamespaceException;
@@ -76,11 +78,15 @@ import jakarta.servlet.http.HttpServletResponse;
  * the proxy servlet will be able to access the content and provide it to the web UIs through the
  * standard web authentication mechanism (if enabled).
  *
+ * Like the sitemaps in the REST API, the content is only served to requests with the user role. All requests that do
+ * not name an Image or Video widget with a usable url get the same answer, and the reason is only logged.
+ *
  * This servlet also supports data streams, such as a webcam video stream etc.
  *
  * @author Kai Kreuzer - Initial contribution
  * @author John Cocula - added optional Image/Video item= support; refactored to allow use of later spec servlet
  * @author Mark Herwege - Implement sitemap registry
+ * @author Dan Cunningham - Require the user role, same answer for all unusable widgets
  */
 @NonNullByDefault
 @Component(immediate = true, configurationPid = "org.openhab.sitemap")
@@ -97,6 +103,28 @@ public class ProxyServletService extends HttpServlet {
     private static final String CONFIG_ALLOWED_HOSTS = "allowedHosts";
     public static final String ATTR_URI = ProxyServletService.class.getName() + ".URI";
     public static final String ATTR_SERVLET_EXCEPTION = ProxyServletService.class.getName() + ".ProxyServletException";
+    static final String MSG_WIDGET_NOT_FOUND = "No matching Image or Video widget could be found!";
+
+    /**
+     * Time in ms after which the HTTP clients of the proxy drop a destination (scheme, host and port) that is no longer
+     * in use. For item states, the port is chosen by whoever sets the state.
+     */
+    static final long DESTINATION_IDLE_TIMEOUT = 10000;
+
+    /**
+     * Upper limit in bytes for the response headers of the proxied server, which Jetty does not limit by default: the
+     * server could fill the heap with header lines. An image or a video needs only a few headers.
+     */
+    static final int MAX_RESPONSE_HEADERS_SIZE = 64 * 1024;
+
+    /**
+     * The response headers of the proxied server that are passed on to the client: the ones that describe the content.
+     * Cookies, redirects, requests for credentials and any other header must not reach the client in the name of
+     * openHAB.
+     */
+    private static final Set<String> RELAYED_RESPONSE_HEADERS = Set.of("accept-ranges", "cache-control",
+            "content-encoding", "content-length", "content-range", "content-type", "etag", "expires", "last-modified",
+            "pragma", "vary");
 
     private final Logger logger = LoggerFactory.getLogger(ProxyServletService.class);
 
@@ -107,13 +135,15 @@ public class ProxyServletService extends HttpServlet {
     protected final HttpService httpService;
     protected final ItemUIRegistry itemUIRegistry;
     protected final SitemapRegistry sitemapRegistry;
+    private final ServletAuthorization authorization;
 
     @Activate
     public ProxyServletService(@Reference HttpService httpService, @Reference ItemUIRegistry itemUIRegistry,
-            @Reference SitemapRegistry sitemapRegistry, Map<String, Object> config) {
+            @Reference SitemapRegistry sitemapRegistry, @Reference AuthFilter authFilter, Map<String, Object> config) {
         this.httpService = httpService;
         this.itemUIRegistry = itemUIRegistry;
         this.sitemapRegistry = sitemapRegistry;
+        this.authorization = new ServletAuthorization(authFilter);
         this.allowedHosts = parseAllowedHosts(config.get(CONFIG_ALLOWED_HOSTS));
 
         Servlet servlet = getImpl();
@@ -145,6 +175,9 @@ public class ProxyServletService extends HttpServlet {
             return false;
         }
         if (!"http".equalsIgnoreCase(scheme) && !"https".equalsIgnoreCase(scheme)) {
+            return false;
+        }
+        if (uri.getPort() == 0 || uri.getPort() > 65535) {
             return false;
         }
         host = host.toLowerCase(Locale.ROOT);
@@ -252,39 +285,19 @@ public class ProxyServletService extends HttpServlet {
                 }
             }
 
-            String sitemapName = request.getParameter("sitemap");
-            if (sitemapName == null) {
-                throw new ProxyServletException(HttpServletResponse.SC_BAD_REQUEST,
-                        "Parameter 'sitemap' must be provided!");
+            if (!authorization.hasUserRole(request)) {
+                throw new ProxyServletException(HttpServletResponse.SC_UNAUTHORIZED, "Authentication required!");
             }
 
-            String widgetId = request.getParameter("widgetId");
-            if (widgetId == null) {
-                throw new ProxyServletException(HttpServletResponse.SC_BAD_REQUEST,
-                        "Parameter 'widgetId' must be provided!");
-            }
-
-            Sitemap sitemap = getSitemap(sitemapName);
-
-            if (sitemap == null) {
-                throw new ProxyServletException(HttpServletResponse.SC_NOT_FOUND,
-                        String.format("Sitemap '%s' could not be found!", sitemapName));
-            }
-
-            Widget widget = itemUIRegistry.getWidget(sitemap, widgetId);
-            if (widget == null) {
-                throw new ProxyServletException(HttpServletResponse.SC_NOT_FOUND,
-                        String.format("Widget '%s' could not be found!", widgetId));
-            }
-
+            Widget widget = getWidget(request);
             String uriString;
             if (widget instanceof Image image) {
                 uriString = image.getUrl();
             } else if (widget instanceof Video video) {
                 uriString = video.getUrl();
             } else {
-                throw new ProxyServletException(HttpServletResponse.SC_FORBIDDEN,
-                        String.format("Widget type '%s' is not supported!", widget.getClass().getName()));
+                logger.debug("Widget type '{}' is not supported", widget.getClass().getName());
+                throw new ProxyServletException(HttpServletResponse.SC_NOT_FOUND, MSG_WIDGET_NOT_FOUND);
             }
 
             String itemName = widget.getItem();
@@ -318,8 +331,9 @@ public class ProxyServletService extends HttpServlet {
                 request.setAttribute(ATTR_URI, uri);
                 return uri;
             } catch (MalformedURLException | URISyntaxException ex) {
-                throw new ProxyServletException(HttpServletResponse.SC_INTERNAL_SERVER_ERROR,
-                        String.format("URL '%s' is not a valid URL.", uriString));
+                // the url may hold credentials, so it is neither sent nor logged
+                logger.debug("The url of widget '{}' is missing or not a valid URL", request.getParameter("widgetId"));
+                throw new ProxyServletException(HttpServletResponse.SC_NOT_FOUND, MSG_WIDGET_NOT_FOUND);
             }
         } catch (ProxyServletException pse) {
             request.setAttribute(ATTR_SERVLET_EXCEPTION, pse);
@@ -327,8 +341,34 @@ public class ProxyServletService extends HttpServlet {
         }
     }
 
-    private @Nullable Sitemap getSitemap(String sitemapName) {
-        return sitemapRegistry.get(sitemapName);
+    /**
+     * Looks up the widget named by the request. The caller must have checked the role of the request.
+     */
+    private Widget getWidget(HttpServletRequest request) throws ProxyServletException {
+        String sitemapName = request.getParameter("sitemap");
+        if (sitemapName == null) {
+            throw new ProxyServletException(HttpServletResponse.SC_BAD_REQUEST,
+                    "Parameter 'sitemap' must be provided!");
+        }
+
+        String widgetId = request.getParameter("widgetId");
+        if (widgetId == null) {
+            throw new ProxyServletException(HttpServletResponse.SC_BAD_REQUEST,
+                    "Parameter 'widgetId' must be provided!");
+        }
+
+        Sitemap sitemap = sitemapRegistry.get(sitemapName);
+        if (sitemap == null) {
+            logger.debug("Sitemap '{}' could not be found", sitemapName);
+            throw new ProxyServletException(HttpServletResponse.SC_NOT_FOUND, MSG_WIDGET_NOT_FOUND);
+        }
+
+        Widget widget = itemUIRegistry.getWidget(sitemap, widgetId);
+        if (widget == null) {
+            logger.debug("Widget '{}' could not be found", widgetId);
+            throw new ProxyServletException(HttpServletResponse.SC_NOT_FOUND, MSG_WIDGET_NOT_FOUND);
+        }
+        return widget;
     }
 
     private URI createURIFromString(@Nullable String url) throws MalformedURLException, URISyntaxException {
@@ -342,6 +382,10 @@ public class ProxyServletService extends HttpServlet {
             uri.toURL();
         } catch (IllegalArgumentException e) {
             throw new MalformedURLException(e.getMessage());
+        }
+        if (uri.getHost() == null) {
+            // e.g. a "_" in the host name; the HTTP client would refuse it with an error that quotes the credentials
+            throw new MalformedURLException("The URL has no valid host");
         }
         return uri;
     }
@@ -369,6 +413,40 @@ public class ProxyServletService extends HttpServlet {
     }
 
     /**
+     * Determine if a response header of the proxied server is passed on to the client.
+     *
+     * @param headerName the name of the response header
+     * @return true if the header describes the content, false if it is dropped
+     */
+    boolean isRelayedResponseHeader(String headerName) {
+        return RELAYED_RESPONSE_HEADERS.contains(headerName.toLowerCase(Locale.ROOT));
+    }
+
+    /**
+     * Determine if the status of the proxied server is passed on to the client. Redirects and requests for credentials
+     * are not, as the client would follow them or ask for a password in the name of openHAB.
+     *
+     * @param status the status of the proxied server's response
+     * @return true if the status is passed on, false if the client gets 502 (Bad Gateway) instead
+     */
+    boolean isRelayedStatus(int status) {
+        boolean redirect = status >= 300 && status < 400 && status != HttpServletResponse.SC_NOT_MODIFIED;
+        return !redirect && status != HttpServletResponse.SC_UNAUTHORIZED
+                && status != HttpServletResponse.SC_PROXY_AUTHENTICATION_REQUIRED;
+    }
+
+    /**
+     * Keep the browser from treating the proxied content as a page of openHAB, as it is the proxied server and not
+     * openHAB that decides what the content is.
+     *
+     * @param response the response to the client
+     */
+    void addContentProtectionHeaders(HttpServletResponse response) {
+        response.setHeader("Content-Security-Policy", "sandbox");
+        response.setHeader("X-Content-Type-Options", "nosniff");
+    }
+
+    /**
      * Determine if the request is relative to a video widget.
      *
      * @param request the servlet request
@@ -376,37 +454,15 @@ public class ProxyServletService extends HttpServlet {
      */
     boolean proxyingVideoWidget(HttpServletRequest request) {
         try {
-            String sitemapName = request.getParameter("sitemap");
-            if (sitemapName == null) {
-                throw new ProxyServletException(HttpServletResponse.SC_BAD_REQUEST,
-                        "Parameter 'sitemap' must be provided!");
-            }
-
-            String widgetId = request.getParameter("widgetId");
-            if (widgetId == null) {
-                throw new ProxyServletException(HttpServletResponse.SC_BAD_REQUEST,
-                        "Parameter 'widgetId' must be provided!");
-            }
-
-            Sitemap sitemap = getSitemap(sitemapName);
-            if (sitemap == null) {
-                throw new ProxyServletException(HttpServletResponse.SC_NOT_FOUND,
-                        String.format("Sitemap '%s' could not be found!", sitemapName));
-            }
-
-            Widget widget = itemUIRegistry.getWidget(sitemap, widgetId);
-            if (widget == null) {
-                throw new ProxyServletException(HttpServletResponse.SC_NOT_FOUND,
-                        String.format("Widget '%s' could not be found!", widgetId));
-            }
-
+            // only called once uriFromRequest() has returned a URI, so the role of the request was checked
+            Widget widget = getWidget(request);
             if (widget instanceof Image) {
                 return false;
             } else if (widget instanceof Video) {
                 return true;
             } else {
-                throw new ProxyServletException(HttpServletResponse.SC_FORBIDDEN,
-                        String.format("Widget type '%s' is not supported!", widget.getClass().getName()));
+                logger.debug("Widget type '{}' is not supported", widget.getClass().getName());
+                throw new ProxyServletException(HttpServletResponse.SC_NOT_FOUND, MSG_WIDGET_NOT_FOUND);
             }
         } catch (ProxyServletException pse) {
             request.setAttribute(ATTR_SERVLET_EXCEPTION, pse);

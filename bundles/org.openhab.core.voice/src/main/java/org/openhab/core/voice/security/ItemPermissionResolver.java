@@ -30,6 +30,9 @@ import org.openhab.core.items.Item;
  * The closest parent layer has priority over further away layers.</li>
  * <li>System Default: If no explicit configuration is found on the Item or any of its ancestors, the system-wide
  * default is used.</li>
+ * <li>Group members: As a command sent to a group is forwarded to all of its members, a group that would be
+ * {@link ItemPermission#READ_WRITE} according to the rules above is only {@link ItemPermission#READ_ONLY} if any of its
+ * (nested) members is not {@link ItemPermission#READ_WRITE}.</li>
  * </ul>
  *
  * @author Florian Hotze - Initial contribution
@@ -42,6 +45,10 @@ public interface ItemPermissionResolver {
 
     /**
      * Adds a listener that is notified whenever item access may have changed.
+     * <p>
+     * Listeners are notified on item registry, {@code voiceSystem} metadata and configuration changes, but not on group
+     * membership changes made through {@link org.openhab.core.items.GroupItem#addMember(Item)}, which raise no event.
+     * Callers that keep results must therefore check the permission again before using an item.
      * 
      * @param listener the listener to add
      */
@@ -55,7 +62,7 @@ public interface ItemPermissionResolver {
     void removeItemAccessChangeListener(Runnable listener);
 
     /**
-     * Returns the {@link ItemPermission} for an item.
+     * Returns the {@link ItemPermission} for an item, resolved from the current item and metadata state.
      *
      * @param item the item to check
      * @return the item permission

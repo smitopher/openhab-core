@@ -36,9 +36,11 @@ import org.openhab.core.events.Event;
 import org.openhab.core.io.rest.sse.internal.SseItemStatesEventBuilder;
 import org.openhab.core.io.rest.sse.internal.dto.EventDTO;
 import org.openhab.core.items.events.ItemEventFactory;
+import org.openhab.core.items.events.ItemStateChangedEvent;
 import org.openhab.core.items.events.ItemStateEvent;
 import org.openhab.core.library.types.DecimalType;
 
+import jakarta.servlet.http.HttpServletRequest;
 import jakarta.servlet.http.HttpServletResponse;
 import jakarta.ws.rs.core.SecurityContext;
 import jakarta.ws.rs.sse.OutboundSseEvent;
@@ -49,6 +51,7 @@ import jakarta.ws.rs.sse.SseEventSink;
  * Tests which events {@link SseResource} sends to clients of {@code /rest/events}.
  *
  * @author Dan Cunningham - Initial contribution
+ * @author Kai Kreuzer - Add test for topic filters with many wildcards
  */
 @NonNullByDefault
 @ExtendWith(MockitoExtension.class)
@@ -60,9 +63,11 @@ public class SseResourceTest {
 
     private @Mock @NonNullByDefault({}) SseItemStatesEventBuilder itemStatesEventBuilder;
     private @Mock @NonNullByDefault({}) Sse sse;
+    private @Mock @NonNullByDefault({}) HttpServletRequest request;
     private @Mock @NonNullByDefault({}) HttpServletResponse response;
     private @Mock @NonNullByDefault({}) SecurityContext securityContext;
     private @Mock @NonNullByDefault({}) SseEventSink sink;
+    private @Mock @NonNullByDefault({}) SseEventSink otherSink;
 
     private @NonNullByDefault({}) SseResource sseResource;
 
@@ -117,9 +122,26 @@ public class SseResourceTest {
         verify(sink, timeout(TIMEOUT_MILLIS)).send(argThat(hasType(THING_ADDED_EVENT)));
     }
 
+    @Test
+    public void topicFilterWithManyWildcardsDoesNotHoldUpOtherClients() {
+        when(otherSink.send(any())).thenReturn(CompletableFuture.completedFuture(null));
+        // a regular expression converted from this filter would take practically forever to fail on any topic
+        sseResource.listen(sink, request, response, securityContext, "*".repeat(28) + "-");
+        sseResource.listen(otherSink, request, response, securityContext, "openhab/items/*/statechanged");
+
+        sseResource.broadcast(ItemEventFactory.createStateEvent("Kitchen_Light", DecimalType.ZERO, null));
+        sseResource.broadcast(ItemEventFactory.createStateChangedEvent("Kitchen_Light", DecimalType.ZERO,
+                new DecimalType(1), null, null));
+
+        // Events are sent one after the other, so the first event was handled once the second one is sent.
+        verify(otherSink, timeout(TIMEOUT_MILLIS)).send(argThat(hasType(ItemStateChangedEvent.TYPE)));
+        verify(sink, never()).send(argThat(hasType(ItemStateEvent.TYPE)));
+        verify(sink, never()).send(argThat(hasType(ItemStateChangedEvent.TYPE)));
+    }
+
     private void listen(boolean admin) {
         when(securityContext.isUserInRole(Role.ADMIN)).thenReturn(admin);
-        sseResource.listen(sink, response, securityContext, "openhab/*");
+        sseResource.listen(sink, request, response, securityContext, "openhab/*");
     }
 
     private static Event event(String type, String topic, String payload) {

@@ -14,7 +14,6 @@ package org.openhab.core.voice.internal.security;
 
 import java.util.HashSet;
 import java.util.Map;
-import java.util.Objects;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
 
@@ -53,46 +52,45 @@ public class ItemPermissionResolverImpl implements ItemPermissionResolver {
     private final MetadataRegistry metadataRegistry;
 
     private final Set<Runnable> listeners = ConcurrentHashMap.newKeySet();
-    private final ConcurrentHashMap<String, ItemPermission> cache = new ConcurrentHashMap<>();
 
     private volatile ItemPermission implicitPermission = ItemPermission.READ_WRITE;
 
     private final RegistryChangeListener<Item> itemRegistryChangeListener = new RegistryChangeListener<>() {
         @Override
         public void added(Item element) {
-            invalidate();
+            notifyListeners();
         }
 
         @Override
         public void removed(Item element) {
-            invalidate();
+            notifyListeners();
         }
 
         @Override
         public void updated(Item oldElement, Item element) {
-            invalidate();
+            notifyListeners();
         }
     };
 
     private final RegistryChangeListener<Metadata> voiceSystemMetadataChangeListener = new RegistryChangeListener<>() {
         @Override
         public void added(Metadata element) {
-            invalidateIfVoiceSystemMetadata(element);
+            notifyIfVoiceSystemMetadata(element);
         }
 
         @Override
         public void removed(Metadata element) {
-            invalidateIfVoiceSystemMetadata(element);
+            notifyIfVoiceSystemMetadata(element);
         }
 
         @Override
         public void updated(Metadata oldElement, Metadata element) {
-            invalidateIfVoiceSystemMetadata(element);
+            notifyIfVoiceSystemMetadata(element);
         }
 
-        private void invalidateIfVoiceSystemMetadata(Metadata metadata) {
+        private void notifyIfVoiceSystemMetadata(Metadata metadata) {
             if (metadata.getUID().getNamespace().equals(VOICE_SYSTEM_NAMESPACE)) {
-                invalidate();
+                notifyListeners();
             }
         }
     };
@@ -124,7 +122,7 @@ public class ItemPermissionResolverImpl implements ItemPermissionResolver {
     @Modified
     public void modified(Map<String, Object> config) {
         processConfig(config);
-        invalidate();
+        notifyListeners();
     }
 
     @Deactivate
@@ -132,11 +130,9 @@ public class ItemPermissionResolverImpl implements ItemPermissionResolver {
         itemRegistry.removeRegistryChangeListener(itemRegistryChangeListener);
         metadataRegistry.removeRegistryChangeListener(voiceSystemMetadataChangeListener);
         listeners.clear();
-        cache.clear();
     }
 
-    private void invalidate() {
-        cache.clear();
+    private void notifyListeners() {
         for (Runnable listener : listeners) {
             try {
                 listener.run();
@@ -158,12 +154,56 @@ public class ItemPermissionResolverImpl implements ItemPermissionResolver {
 
     @Override
     public ItemPermission getPermission(Item item) {
-        return Objects.requireNonNull(
-                cache.computeIfAbsent(item.getName(), (k) -> getItemPermissionDetails(item).permission()));
+        return getItemPermissionDetails(item).permission();
+    }
+
+    @Override
+    public boolean isAccessible(Item item) {
+        // the group-member rule only turns READ_WRITE into READ_ONLY, so the members don't need to be resolved
+        return resolveOwnOrInheritedAccess(item, implicitPermission).permission() != ItemPermission.NO_ACCESS;
     }
 
     @Override
     public ItemPermissionDetails getItemPermissionDetails(Item item) {
+        ItemPermission implicitPermission = this.implicitPermission;
+        ItemPermissionDetails details = resolveOwnOrInheritedAccess(item, implicitPermission);
+        if (details.permission() == ItemPermission.READ_WRITE && item instanceof GroupItem groupItem) {
+            // a command sent to a group is forwarded to all of its members, so a group must not be writable if any of
+            // its (nested) members is not
+            Set<String> visitedGroups = new HashSet<>();
+            visitedGroups.add(groupItem.getName());
+            ItemPermissionDetails memberRestriction = resolveMemberRestriction(groupItem, implicitPermission,
+                    visitedGroups);
+            if (memberRestriction != null) {
+                return memberRestriction;
+            }
+        }
+        return details;
+    }
+
+    /**
+     * Resolves the restriction caused by the first member, depth-first, of the group and its nested groups that is not
+     * writable. Nested groups that were already visited are skipped.
+     */
+    private @Nullable ItemPermissionDetails resolveMemberRestriction(GroupItem groupItem,
+            ItemPermission implicitPermission, Set<String> visitedGroups) {
+        for (Item member : groupItem.getMembers()) {
+            ItemPermissionDetails memberDetails = resolveOwnOrInheritedAccess(member, implicitPermission);
+            if (memberDetails.permission() != ItemPermission.READ_WRITE) {
+                return new ItemPermissionDetails(ItemPermission.READ_ONLY, memberDetails.source());
+            }
+            if (member instanceof GroupItem memberGroup && visitedGroups.add(member.getName())) {
+                ItemPermissionDetails restriction = resolveMemberRestriction(memberGroup, implicitPermission,
+                        visitedGroups);
+                if (restriction != null) {
+                    return restriction;
+                }
+            }
+        }
+        return null;
+    }
+
+    private ItemPermissionDetails resolveOwnOrInheritedAccess(Item item, ItemPermission implicitPermission) {
         ItemPermission permission = getPermissionMetadata(item);
         if (permission != null) {
             return new ItemPermissionDetails(permission, item.getName());
