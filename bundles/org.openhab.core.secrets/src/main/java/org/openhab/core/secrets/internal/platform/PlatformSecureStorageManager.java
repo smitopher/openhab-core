@@ -178,16 +178,19 @@ public class PlatformSecureStorageManager {
                 PlatformBackend backend = createBackend(backendId, config);
                 if (backend != null) {
                     boolean recorded = recordedId != null;
-                    if (!recorded && Files.exists(softwareKeyFile(), LinkOption.NOFOLLOW_LINKS)) {
+                    // also with a recorded backend: a software backend chosen later can leave a key behind
+                    if (Files.exists(softwareKeyFile(), LinkOption.NOFOLLOW_LINKS)) {
                         if (!moveSoftwareValues(backend)) {
                             return;
                         }
-                        try {
-                            recordBackend(detectedFile, backendId);
-                            recorded = true;
-                        } catch (PlatformKeyException e) {
-                            logger.warn("Cannot record the platform secure storage backend in {}: {}", detectedFile,
-                                    e.getMessage());
+                        if (!recorded) {
+                            try {
+                                recordBackend(detectedFile, backendId);
+                                recorded = true;
+                            } catch (PlatformKeyException e) {
+                                logger.warn("Cannot record the platform secure storage backend in {}: {}", detectedFile,
+                                        e.getMessage());
+                            }
                         }
                     }
                     register(backendId, new DetectedBackend(backend, id -> recordBackend(detectedFile, id), recorded));
@@ -216,7 +219,8 @@ public class PlatformSecureStorageManager {
     /**
      * Moves the values of the software backend to a hardware backend, if a software key exists.
      *
-     * @return <code>false</code> if the move failed. The backend is then closed.
+     * @return <code>false</code> if the move failed. The backend is then closed. A read-only backend cannot take the
+     *         values, so they stay with the software key, and the manager logs a warning and uses the backend.
      */
     private boolean moveSoftwareValues(PlatformBackend backend) {
         if (SoftwareBackend.ID.equals(backend.getBackendId())) {
@@ -229,6 +233,10 @@ public class PlatformSecureStorageManager {
             backend.close();
             logger.warn("{}", failure);
             return false;
+        }
+        String warning = result.warning();
+        if (warning != null) {
+            logger.warn("{}", warning);
         }
         if (result.moved() > 0) {
             logger.info("Sealed {} values of the software backend again with the backend '{}', and deleted the"

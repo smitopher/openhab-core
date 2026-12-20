@@ -57,8 +57,14 @@ final class SoftwareMigration {
      *
      * @param moved the number of values that the hardware backend sealed again
      * @param failure <code>null</code> if nothing was to move or the move worked, otherwise the reason why not
+     * @param warning <code>null</code>, or the reason why values stay with the software key although the target
+     *            backend can be used
      */
-    record Result(int moved, @Nullable String failure) {
+    record Result(int moved, @Nullable String failure, @Nullable String warning) {
+
+        Result(int moved, @Nullable String failure) {
+            this(moved, failure, null);
+        }
     }
 
     /**
@@ -79,10 +85,12 @@ final class SoftwareMigration {
                 return new Result(0, null);
             }
             if (!target.isWritable()) {
-                return new Result(0, "The software backend sealed values in " + sealedDirectory + ", and the backend '"
-                        + target.getBackendId() + "' cannot store them, because it is read-only. Seal the credentials"
-                        + " for that backend, and then delete " + softwareKeyDirectory + " and " + sealedDirectory
-                        + ".");
+                // A read-only backend reads only what root sealed for it, never the values in the sealed directory,
+                // so the values of the software key are unused but do no harm
+                return new Result(0, null, "The software key in " + softwareKeyDirectory + " and its sealed values in "
+                        + sealedDirectory + " are not used: the backend '" + target.getBackendId()
+                        + "' is read-only, so openHAB cannot move the values to it. If the software backend is no"
+                        + " longer used, delete " + softwareKeyDirectory + " and " + sealedDirectory + ".");
             }
             if (!Files.exists(movedDirectory, LinkOption.NOFOLLOW_LINKS)
                     && Files.exists(sealedDirectory, LinkOption.NOFOLLOW_LINKS)) {
