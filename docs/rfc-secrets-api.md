@@ -444,6 +444,21 @@ B3 and B4 still need a run with a hardware token before their pull requests open
 
 **Container images for the alpha.** Alpha images for Docker and Kubernetes go to the GitHub Container Registry of the fork, `ghcr.io/smitopher/`, and not to Docker Hub. The image names do not contain `openhab`, and each image has a label that marks it as an unofficial test build of unmerged code. So nobody can mistake an alpha image for the official `openhab/openhab` images. Run an alpha image next to a production openHAB, not in its place, and use test passwords only. The alpha 2 image is `ghcr.io/smitopher/secrets-alpha:2`, for x86-64 only. It adds OpenSC and `libykcs11` for USB tokens, and it does not contain SoftHSM2.
 
+### Beta criteria
+
+The test releases stay alpha releases until the Secrets API is feature complete, and the first release after that is the beta. Feature complete means that all five phases are built, not that they are merged:
+
+- **Phase 1** is code complete.
+- **Phase 2** is built, except the move to a new host in embedded mode (section 4).
+- **Phase 3:** `/rest/secrets`, export masking, the console commands, `SecretStore` with a scope for each add-on, and the OAuth migration.
+- **Phase 4:** resolution for module handlers, profiles and services.
+- **Phase 5:** the Web UI and the documentation. In the UI, a user can configure the secrets add-on, store a secret and pick a secret. The console and a file editor are not necessary.
+
+Two things do not hold back the beta:
+
+- **Defects and hardware coverage.** The beta is there to find them. Testers can try hardware that no run covered yet during the beta, such as a Raspberry Pi or a hardware token for B3 and B4.
+- **Merges.** Beta releases come from the fork, like the alpha releases. The reviews of the pull requests continue in parallel.
+
 ## Open questions
 
 1. **Device PINs.** Answered in Revision 7: `SunPKCS11` cannot use a YubiKey PIV or OpenSC token without a login, so `pkcs11` needs a PIN. A device PIN unlocks only its token, so rule 1 now permits it. On a host with a TPM and systemd, the TPM seals the PIN (B4). Otherwise openHAB reads it from a file that only openHAB may read.
@@ -605,5 +620,9 @@ B3 and B4 still need a run with a hardware token before their pull requests open
 - Added the results of alpha 3 on Linux, Windows and macOS, and the two defects that it found (Phasing).
 - Partly answered open question 5, and added open question 11 about a provider that becomes available after it registers.
 - Updated the summary, the steps that need a person and section 7 for embedded mode.
+
+**Revision 27:**
+
+- Added the criteria for the beta: all five phases built, with defects, hardware coverage and merges left to the beta (Phasing).
 
 Claude Opus 5.5 the bot
