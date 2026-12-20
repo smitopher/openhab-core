@@ -406,7 +406,11 @@ The unit tests of B2, B3, B4, B5 and B6 use software stand-ins for the TPM, the 
 - **macOS 27.3** on an M2 Mac with `secure-enclave`. The key file had mode 600. Without access to the key file and the sealed values, the backend was not available and references waited.
 - **Docker** with the alpha image and SoftHSM2 in a test layer. The add-ons came from the image. Without a reachable token, `libykcs11` failed with `CKR_DEVICE_ERROR`, and the backend reported it.
 
-The run found one defect: after a change of the account, the warning repeated only the path of the folder. B5 and B6 now name the other account or user. Alpha 2 did not run on Linux with a TPM.
+The run found one defect: after a change of the account, the warning repeated only the path of the folder. B5 and B6 now name the other account or user.
+
+**Alpha 2.1.** It has the same Secrets API code as alpha 2, with the current openhab-core `main` merged in. On 2026-12-19, it ran on Linux with the physical TPM of the alpha 1 run, next to the production openHAB 5.3.0.RC1 on the same host, against a new OpenBao 2.7.4 dev server. It was installed from the published release. All 13 checks of the test script passed, and no file in `userdata` held a secret value. A pending Thing started 10 seconds after its secret was added, and the Things started 10 seconds after the unseal. The production instance kept the same process through the whole run. "Saving keeps the reference" is not in the script and did not run.
+
+In the alpha 1 run, the check of a channel setting did not pass. The cause was the test script, which sent the text `REFRESH` to a String item and so replaced the state of the item. The alpha 2.1 run reads the item without a command, and the check passes.
 
 B3 and B4 still need a run with a hardware token before their pull requests open. No run so far updated the kernel or the firmware between the sealing and the use of a credential.
 
@@ -555,5 +559,10 @@ B3 and B4 still need a run with a hardware token before their pull requests open
 - Described the warning of `cng` and `secure-enclave` when another account or user sealed the values (section 3 and Platform support).
 - Added the PKCS#11 libraries of the image and the Windows service documentation to the downstream changes (Compatibility).
 - Updated passages that still described the state before alpha 2: the summary, the test notes of `cng` and `secure-enclave`, the backends that accept a wrapping token, the unpublished test image, and the answer to open question 1.
+
+**Revision 24:**
+
+- Added the results of alpha 2.1 on Linux with a physical TPM, so all four backends ran on alpha 2 or 2.1 (Phasing).
+- Explained why the check of a channel setting did not pass in the alpha 1 run (Phasing).
 
 Claude Opus 5.5 the bot
