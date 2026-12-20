@@ -23,7 +23,8 @@ import javax.crypto.KeyAgreement;
 import org.eclipse.jdt.annotation.NonNullByDefault;
 
 /**
- * A {@link TokenKey} with a software key pair, for tests without a token.
+ * A {@link TokenKey} with a key pair in memory. The <code>software</code> backend uses it, and so do the tests of the
+ * hardware backends. No hardware protects the private key.
  *
  * @author Christopher Smith - Initial contribution
  */
@@ -33,6 +34,11 @@ class SoftwareTokenKey implements TokenKey {
     private final KeyPair keyPair;
     boolean closed;
 
+    /**
+     * Creates a new key pair.
+     *
+     * @param curve the name of the curve, for example <code>secp256r1</code>
+     */
     SoftwareTokenKey(String curve) {
         try {
             KeyPairGenerator generator = KeyPairGenerator.getInstance("EC");
@@ -41,6 +47,17 @@ class SoftwareTokenKey implements TokenKey {
         } catch (GeneralSecurityException e) {
             throw new IllegalStateException(e);
         }
+    }
+
+    /**
+     * Uses a stored key pair.
+     */
+    SoftwareTokenKey(KeyPair keyPair) {
+        this.keyPair = keyPair;
+    }
+
+    KeyPair getKeyPair() {
+        return keyPair;
     }
 
     @Override
