@@ -408,7 +408,7 @@ The unit tests of B2, B3, B4, B5 and B6 use software stand-ins for the TPM, the 
 
 The run found one defect: after a change of the account, the warning repeated only the path of the folder. B5 and B6 now name the other account or user.
 
-**Alpha 2.1.** It has the same Secrets API code as alpha 2, with the current openhab-core `main` merged in. On 2026-12-19, it ran on Linux with the physical TPM of the alpha 1 run, next to the production openHAB 5.3.0.RC1 on the same host, against a new OpenBao 2.7.4 dev server. It was installed from the published release. All 13 checks of the test script passed, and no file in `userdata` held a secret value. A pending Thing started 10 seconds after its secret was added, and the Things started 10 seconds after the unseal. The production instance kept the same process through the whole run. "Saving keeps the reference" is not in the script and did not run.
+**Alpha 2.1.** It has the same Secrets API code as alpha 2, with the current openhab-core `main` merged in. On 2026-12-19, it ran on Linux with the physical TPM of the alpha 1 run, next to the production openHAB 5.3.0.RC1 on the same host, against a new OpenBao 2.7.4 dev server. It was installed from the published release. All 13 checks of the test script passed, and no file in `userdata` held a secret value. A pending Thing started 10 seconds after its secret was added, and the Things started 10 seconds after the unseal. The production instance kept the same process through the whole run. "Saving keeps the reference" passed in a separate run: a Thing created through the REST API, as the UI creates it, saved its resolved configuration through the channel `save`, and the stored configuration kept the `${SECRET:}` reference.
 
 In the alpha 1 run, the check of a channel setting did not pass. The cause was the test script, which sent the text `REFRESH` to a String item and so replaced the state of the item. The alpha 2.1 run reads the item without a command, and the check passes.
 
@@ -564,5 +564,9 @@ B3 and B4 still need a run with a hardware token before their pull requests open
 
 - Added the results of alpha 2.1 on Linux with a physical TPM, so all four backends ran on alpha 2 or 2.1 (Phasing).
 - Explained why the check of a channel setting did not pass in the alpha 1 run (Phasing).
+
+**Revision 25:**
+
+- Added the result of "Saving keeps the reference" with alpha 2.1 on the physical TPM, so every runbook test passed there (Phasing).
 
 Claude Opus 5.5 the bot
