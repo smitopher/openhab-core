@@ -38,6 +38,7 @@ import org.junit.jupiter.api.condition.DisabledOnOs;
 import org.junit.jupiter.api.condition.OS;
 import org.junit.jupiter.api.io.TempDir;
 import org.mockito.ArgumentCaptor;
+import org.openhab.core.secrets.PlatformKeyException;
 import org.openhab.core.secrets.PlatformSecureStorage;
 import org.osgi.framework.BundleContext;
 import org.osgi.framework.ServiceRegistration;
@@ -260,6 +261,53 @@ public class PlatformSecureStorageManagerTest {
         assertEquals(CngBackend.ID, Files.readString(detectedFile()));
         assertEquals("s3cr3t",
                 new String(storage.load("org.openhab.secrets.openbao").orElseThrow(), StandardCharsets.UTF_8));
+    }
+
+    private void storeWithSoftware() throws PlatformKeyException {
+        SoftwareBackend software = new SoftwareBackend(SoftwareBackend.CONFIRMATION_WORD, tempDir.resolve("platform"),
+                tempDir.resolve(SoftwareBackend.ID));
+        assertNull(software.getUnavailableReason());
+        software.store("org.openhab.secrets.openbao", "s3cr3t".getBytes(StandardCharsets.UTF_8));
+        software.close();
+    }
+
+    @Test
+    public void usesAConfiguredReadOnlyBackendAndLeavesTheSoftwareValues() throws Exception {
+        storeWithSoftware();
+
+        createManager(SYSTEMD_CREDS);
+
+        assertEquals(SystemdCredsBackend.ID, registeredStorage().getBackendId());
+        assertTrue(Files.exists(tempDir.resolve(SoftwareBackend.ID).resolve(SoftwareBackend.KEY_FILE_NAME)));
+        assertTrue(Files.exists(tempDir.resolve("platform").resolve("org.openhab.secrets.openbao")));
+    }
+
+    @Test
+    public void usesADetectedReadOnlyBackendAndLeavesTheSoftwareValues() throws Exception {
+        Files.createDirectories(detectedFile().getParent());
+        Files.writeString(detectedFile(), SystemdCredsBackend.ID);
+        storeWithSoftware();
+
+        createManager(Map.of());
+
+        assertEquals(SystemdCredsBackend.ID, registeredStorage().getBackendId());
+        assertTrue(Files.exists(tempDir.resolve(SoftwareBackend.ID).resolve(SoftwareBackend.KEY_FILE_NAME)));
+    }
+
+    @Test
+    public void movesTheValuesOfTheSoftwareBackendToARecordedBackend() throws Exception {
+        credentialsDirectory = null;
+        Files.createDirectories(detectedFile().getParent());
+        Files.writeString(detectedFile(), SecureEnclaveBackend.ID);
+        storeWithSoftware();
+
+        createManager(Map.of());
+
+        PlatformSecureStorage storage = registeredStorage();
+        assertEquals(SecureEnclaveBackend.ID, storage.getBackendId());
+        assertEquals("s3cr3t",
+                new String(storage.load("org.openhab.secrets.openbao").orElseThrow(), StandardCharsets.UTF_8));
+        assertFalse(Files.exists(tempDir.resolve(SoftwareBackend.ID)));
     }
 
     @Test

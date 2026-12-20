@@ -128,13 +128,15 @@ public class SoftwareMigrationTest {
     }
 
     @Test
-    public void refusesAReadOnlyBackend() throws PlatformKeyException {
+    public void leavesTheValuesForAReadOnlyBackendWithAWarning() throws PlatformKeyException {
         storeWithSoftware(FIRST);
 
         SoftwareMigration.Result result = SoftwareMigration.run(sealedDirectory(), softwareDirectory(),
                 new SystemdCredsBackend(tempDir.toString(), tempDir));
 
-        assertTrue(String.valueOf(result.failure()).contains("read-only"), result.failure());
+        assertNull(result.failure());
+        assertEquals(0, result.moved());
+        assertTrue(String.valueOf(result.warning()).contains("read-only"), result.warning());
         assertTrue(Files.exists(sealedDirectory().resolve(FIRST)));
         assertTrue(Files.exists(softwareDirectory()));
     }
