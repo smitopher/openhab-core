@@ -13,7 +13,7 @@ ${ENCRYPTED:openbao/vault:v1:AbC...}  # ciphertext kept in the configuration, de
 
 Core supplies the references, the SPIs, masking in exports and a hardware-backed store for the credentials of the secrets add-on. Add-ons of a new `secrets` type store and encrypt the secrets. The first one is [OpenBao](https://openbao.org/), the open-source fork of HashiCorp Vault.
 
-Phase 1 is code complete, with all four platform backends. Phase 2, the OpenBao add-on, is built. Test releases with both phases passed on Linux with a physical TPM, on Windows 11 with a TPM, on an Apple Silicon Mac and in Docker. [Phasing](#phasing) lists the pull requests and the test results.
+Phase 1 is code complete, with all four platform backends. Phase 2, the OpenBao add-on, is built, with an external and an embedded mode. In embedded mode the add-on runs its own OpenBao server, so a user needs no OpenBao administration. Test releases passed on Linux with a physical TPM, on Windows 11 with a TPM, on an Apple Silicon Mac and in Docker. [Phasing](#phasing) lists the pull requests and the test results.
 
 ## Rules
 
@@ -58,8 +58,8 @@ openHAB cannot be zero-knowledge: bindings must send the real password to the de
 
 **Steps that need a person.** Every start is unattended. Only two steps need a person, because automating them needs a stored secret:
 
-- **Enrollment.** The store must trust this host once. In external mode, a person or a CI job gives openHAB a single-use, response-wrapped token. In embedded mode, the first start creates the store.
-- **Recovery.** A cleared TPM, a failed board or a lost token means new hardware. The new hardware needs an offline recovery secret, such as the OpenBao recovery shares on paper or a second token.
+- **Enrollment.** The store must trust this host once. In external mode, a person or a CI job gives openHAB a single-use, response-wrapped token. In embedded mode, the first start creates the store. With `systemd-creds`, root first seals the key of embedded mode once.
+- **Recovery.** A cleared TPM, a failed board or a lost token means new hardware. The new hardware needs an offline recovery secret, such as the recovery key of embedded OpenBao on paper or a second token.
 
 A person at every start is the only defense against theft of the whole device, and it prevents an unattended restart after a power failure. This RFC chooses unattended starts. A token with a touch policy other than `never` cannot start unattended.
 
@@ -197,12 +197,15 @@ The OpenBao add-on:
 - **Private settings.** Declarative Services copies the configuration of a component into its service properties, which every bundle and the Karaf console can read. The add-on settings can hold a wrapping token, so the add-on registers its providers itself, without service properties. Every secrets add-on must keep its settings out of its service properties.
 - **Transport.** The add-on requires `https`, except for a loopback address such as a local dev server. It never sends a request to a loopback address through a system proxy.
 - **External mode.** It connects to an OpenBao server the user runs. The add-on uses only the API OpenBao shares with HashiCorp Vault, so Vault may also work. That is not a promise.
-- **Embedded mode** (proposed). The add-on runs `bao server` itself, the way the Matter binding runs matter.js:
-  - It uses a system-installed `bao`, or downloads a pinned release and verifies its checksum and signature.
-  - It listens only on localhost or a Unix socket. Raft storage lives in `userdata/openbao`, encrypted by OpenBao.
-  - **First start:** the add-on initializes OpenBao. It seals the unseal key with the platform secure storage, shows the recovery key shares once for offline storage, and revokes the root token.
-  - **Every start:** the add-on unseals the key with the hardware and unseals OpenBao, unattended.
-  - **New host:** restore `userdata`, unseal once with the recovery shares, and the key is re-sealed with the new hardware.
+- **Embedded mode.** The add-on runs `bao server` itself, the way the Matter binding runs matter.js. The setting `mode` selects it, and external mode stays the default.
+  - **The program.** The add-on uses the path in the setting `baoPath`, then `bao` on the `PATH`. Without either, it downloads OpenBao 2.7.4 from the OpenBao releases on GitHub and checks the archive against SHA-256 hashes in the add-on. A maintainer verifies the signature of the OpenBao checksums once, when a new version goes into the add-on. The add-on seals the hash of the extracted program and checks the program at every start.
+  - **The server.** It listens only on `127.0.0.1`, on the port in the setting `port` (default 8210) and the next port for its cluster address. It uses Raft storage in `userdata/openbao`, which OpenBao encrypts. The web UI is off. Only the account that runs openHAB can open the folder: mode 700 on Linux and macOS, and one access entry for that account on Windows.
+  - **One key in hardware.** Platform secure storage holds one 32-byte key of embedded mode, `org.openhab.secrets.openbao.embedded`. A writable backend (`pkcs11`, `cng` or `secure-enclave`) creates it. With the read-only `systemd-creds` backend, root seals 32 random bytes once as this credential. The key seals the files in `userdata/openbao` that hold the unseal key, the AppRole credentials, the recovery key and the hash of the program, with AES-256-GCM.
+  - **First start:** the add-on initializes OpenBao with one key share. It saves the sealed unseal key and root token before it does anything else. Then it mounts KV v2 and Transit with a derived key, creates a policy and an AppRole role that accepts logins only from `127.0.0.1`, and revokes the root token. An interrupted setup continues at the next start, because the root token stays sealed until the setup ends. After the setup, the add-on uses the same AppRole client as in external mode.
+  - **The recovery key** is the unseal key. It stays sealed until an admin runs `openhab:openbao recovery` in the console, which shows it once and deletes openHAB's copy. openHAB never logs it. Until the admin runs the command, the add-on logs a warning at every start.
+  - **Every start:** the add-on first checks that the key opens the sealed state. A key from other hardware stops the start before the add-on downloads or writes anything. Then the add-on starts the server and unseals it, unattended. When the server stops, the add-on starts it again after 30 seconds.
+  - **Managing values.** No person has a token for the embedded server. Until the Main UI page of section 7 exists, the console commands `openhab:openbao put`, `remove`, `list` and `encrypt` manage the values. `put` and `encrypt` read the value twice with hidden input. So the value does not appear on the command line, in the console history or in a log.
+  - **New host** (not built). The plan: restore `userdata`, unseal once with the recovery key, and seal again with the new hardware. The add-on also needs a new `secret_id` then, which takes OpenBao's `generate-root` flow. Until then, the answer to a key from other hardware is to delete `userdata/openbao` and enter the secrets again.
 
 #### Why OpenBao
 
@@ -260,12 +263,12 @@ A user manages secrets in the Main UI. The user does not need the web UI of the 
 
 A provider implements only the SPI in section 2. Most stores fit it:
 
-| Provider                  | List | Write and delete | Management URL      |
-| ------------------------- | ---- | ---------------- | ------------------- |
-| OpenBao                   | yes  | yes              | OpenBao web UI      |
-| Bitwarden Secrets Manager | yes  | yes              | Bitwarden web vault |
-| Docker or Kubernetes      | yes  | no               | none                |
-| 1Password Connect         | yes  | yes              | 1Password           |
+| Provider                  | List | Write and delete | Management URL                 |
+| ------------------------- | ---- | ---------------- | ------------------------------ |
+| OpenBao                   | yes  | yes              | OpenBao web UI (external mode) |
+| Bitwarden Secrets Manager | yes  | yes              | Bitwarden web vault            |
+| Docker or Kubernetes      | yes  | no               | none                           |
+| 1Password Connect         | yes  | yes              | 1Password                      |
 
 For a read-only provider, the page shows the names and says that the values are managed outside openHAB.
 
@@ -284,7 +287,7 @@ For a read-only provider, the page shows the names and says that the values are 
 - openHAB does not proxy or embed that UI. A proxy would make openHAB a path into the store, and would mix the logins of openHAB and the store.
 - The user signs in to the store as a person, with a policy for people, for example by user name and password or OIDC in OpenBao. openHAB's own credentials stay sealed in hardware, and no user ever receives them. The audit log of the store records who read which value.
 - The documentation of each provider add-on says where openHAB keeps its secrets, for example `kv/openhab/<name>` in OpenBao. The user then needs only one page of the store's UI.
-- In embedded mode, the OpenBao web UI is off by default (`ui = false`). A user can turn it on.
+- In embedded mode, the OpenBao web UI is off and the add-on gives no management URL. No person signs in to the embedded server. Until the Main UI page exists, the console commands of section 4 manage the values.
 
 ## Platform support
 
@@ -361,9 +364,9 @@ On Windows 11, the tests found these owners: `NT SERVICE\openHAB` for the virtua
 | Phase | Scope                                                                                                                                                                                                                                                                        |
 | ----- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | 1     | `VariableResolver`, `SecretProvider`, `EncryptionProvider` and `SecretService`. `PlatformSecureStorage` with `systemd-creds`, `pkcs11`, `cng` and `secure-enclave`. The `secrets` add-on type. Resolution for Thing and channel configuration. Validation and logging fixes. |
-| 2     | OpenBao add-on, external mode, KV and Transit.                                                                                                                                                                                                                               |
+| 2     | OpenBao add-on, external and embedded mode, KV and Transit.                                                                                                                                                                                                                  |
 | 3     | `/rest/secrets`, export masking, console commands, `SecretStore` and per-add-on scoping, OAuth migration.                                                                                                                                                                    |
-| 4     | Embedded OpenBao and resolution for module handlers, profiles and services.                                                                                                                                                                                                  |
+| 4     | Resolution for module handlers, profiles and services.                                                                                                                                                                                                                       |
 | 5     | Web UI and documentation.                                                                                                                                                                                                                                                    |
 
 Phase 1 is a stack of small pull requests. Each one builds and passes its tests on its own. A pull request opens only after the one it depends on has a review. "Done" means that the change and its tests are complete, but the pull request is not open yet.
@@ -387,6 +390,7 @@ Phase 1 is a stack of small pull requests. Each one builds and passes its tests 
 | B5 | Add the `cng` backend for Windows                              | B4         | Done, opens after B4            |
 | B6 | Add the `secure-enclave` backend for macOS                     | B5         | Done, opens after B5            |
 | O1 | Add the OpenBao add-on, in openhab-addons                      | B1, B2, C2 | Done, opens after B1, B2 and C2 |
+| O2 | Add embedded mode to the OpenBao add-on, in openhab-addons     | O1         | Done, opens after O1            |
 
 The unit tests of B2, B3, B4, B5 and B6 use software stand-ins for the TPM, the token, CNG and the Secure Enclave. B5 also passed a manual test with a TPM 2.0 on Windows 11, and B6 with the Secure Enclave of an M2 Mac on macOS 27.3. B3 passed a manual test with SoftHSM2, which is a software token, and B6 with the OpenBao add-on passed the same test in Docker containers ([Platform support](#platform-support)). Alpha 2 ran the whole stack on Windows, macOS and in Docker (below). The branches of the pull requests that are not open yet are on the fork `smitopher/openhab-core`, and the OpenBao add-on is on `smitopher/openhab-addons`.
 
@@ -412,6 +416,30 @@ The run found one defect: after a change of the account, the warning repeated on
 
 In the alpha 1 run, the check of a channel setting did not pass. The cause was the test script, which sent the text `REFRESH` to a String item and so replaced the state of the item. The alpha 2.1 run reads the item without a command, and the check passes.
 
+**Alpha 3.** It is the alpha 2.1 release with the OpenBao add-on of O2 in embedded mode. On 2026-12-20, it ran on the three platforms below, each time with an empty `userdata/openbao`. The first start initialized and configured the server and unsealed it by itself, within a minute after openHAB started. On each platform, the same checks passed:
+
+- A secret stored with `openhab:openbao put` resolved, and a wrong value took the Thing offline.
+- A missing secret held its Thing, which started 6 to 8 seconds after `put`.
+- An `${ENCRYPTED:}` value from `openhab:openbao encrypt` decrypted, and the same ciphertext in another Thing failed with `DECRYPTION_FAILED`.
+- A channel setting resolved.
+- The console showed only `*` for a value.
+- A killed server started again and unsealed. A restart of openHAB unsealed the server without a new initialization and left no server process behind.
+- `openhab:openbao recovery` showed the recovery key once and deleted the sealed copy.
+- No file in `userdata` or `conf` held a secret value.
+
+The platforms:
+
+- **Linux** with the physical TPM of the alpha 1 run and `systemd-creds`, next to the production openHAB. The add-on downloaded OpenBao. 23 of 23 checks passed. The console also refused two different values, and the warning about the recovery key stopped after the command. Without the credential, the add-on waited and started no server. Core refused a credential that the host key also protects. The add-on refused a key from other hardware with the message about a cleared TPM, and the sealed state did not change.
+- **Windows 11** with a TPM and `cng`, as `NT SERVICE\openHAB`. The add-on downloaded OpenBao. 14 of 16 checks passed. The 2 failures were faults of the test script. One check expected the download in the log of a later start, and one check waited less than the retry delay below.
+- **macOS 27.3** on an M2 Mac with `secure-enclave`. The add-on used `bao` from the `PATH`. 19 of 19 checks passed. A deleted key of embedded mode made the add-on create a new key, which it then refused before it started the server.
+
+The run found two defects, and O2 now fixes both:
+
+- With a key from other hardware, the add-on downloaded OpenBao again and sealed the hash of the program with the wrong key. Only then did it refuse the sealed state. The add-on now checks the key first.
+- On Windows, `userdata/openbao` inherited read access for all local users from its parent folder. The key of embedded mode sealed the files, so no value leaked. The add-on now gives only the account that runs openHAB access, as core does for its own folder.
+
+The run also showed a limit of the SPI. The OpenBao provider registers while the embedded server starts, so a Thing that the framework initializes then fails with `UNAVAILABLE`. A provider cannot report that it became available, so the Thing waits for the next retry of the framework. After a restart on Windows, the server was ready after 53 seconds, and the Thing started after 97 seconds. Open question 11 asks how to close this gap.
+
 B3 and B4 still need a run with a hardware token before their pull requests open. No run so far updated the kernel or the firmware between the sealing and the use of a credential.
 
 **Container images for the alpha.** Alpha images for Docker and Kubernetes go to the GitHub Container Registry of the fork, `ghcr.io/smitopher/`, and not to Docker Hub. The image names do not contain `openhab`, and each image has a label that marks it as an unofficial test build of unmerged code. So nobody can mistake an alpha image for the official `openhab/openhab` images. Run an alpha image next to a production openHAB, not in its place, and use test passwords only. The alpha 2 image is `ghcr.io/smitopher/secrets-alpha:2`, for x86-64 only. It adds OpenSC and `libykcs11` for USB tokens, and it does not contain SoftHSM2.
@@ -422,12 +450,13 @@ B3 and B4 still need a run with a hardware token before their pull requests open
 1. **TPM in containers.** Is a native TPM backend (JNA to `libtss2-esys`) worth building so containers can use a TPM?
 1. **Podman Quadlet.** systemd can decrypt a credential into the unit's RAM-only directory and mount it into the container. Does that count as plaintext outside openHAB?
 1. **OpenBao's own unseal in external mode.** Does rule 1 cover it, or is it the operator's responsibility?
-1. **Embedded OpenBao.** Is openHAB willing to download, supervise and patch a security-critical binary?
+1. **Embedded OpenBao.** Is openHAB willing to download, supervise and patch a security-critical binary? Partly answered in Revision 26: the add-on pins one OpenBao version with SHA-256 hashes, so a patch of OpenBao needs a new add-on release. An admin who wants to patch sooner can install `bao` and enter its path in `baoPath`.
 1. **The JWT signing key.** `userdata/secrets/` already holds the REST API's JWT signing key in plaintext. Should a later change move it into platform secure storage?
 1. **Fields in a secret.** Answered in Revision 10 for OpenBao: the add-on reads the field after `#`, or the field `value` without `#` (section 4). Core has no rule for fields, so each provider defines its own. Other stores, such as 1Password, also keep several fields in one item.
 1. **TLS client keys in hardware.** Which phase gets the TLS identity API (section 3)? Is `tpm2-pkcs11` an acceptable way for a Linux TPM to sign, given that it adds a PKCS#11 library and its own store of wrapped keys?
 1. **OpenBao's Kubernetes auth method.** In a Kubernetes pod, the add-on could log in to OpenBao with the service account token of the pod, through the `kubernetes` auth method of OpenBao. Then no `secret_id`, no PIN file and no USB token exist. The cluster issues the token for one pod and one audience, and replaces it about every hour. But the token is a bearer token in a file that the pod can read, and the cluster protects it, not hardware. Does rule 1 permit it on Kubernetes?
 1. **Leased secrets.** OpenBao's Databases, LDAP, RabbitMQ and Kubernetes engines create credentials that expire, and OpenBao renews or rotates them. A Thing configuration holds a fixed value. These engines need lease renewal and a way to give the new value to the handler. For example, the framework could initialize the Thing again. Is this worth a later phase? Phase 2 covers only KV and Transit.
+1. **A provider that becomes available.** The framework tries a held Thing again when a provider registers or goes away, and after its retry delay. A provider that registers before its store is ready cannot report the moment when the store becomes ready. Should `SecretProvider` get a way to report a change of its availability, or should a provider register only when its store is ready? With a later registration, the console commands and the status of the provider need another way to work while the store starts.
 
 **Revision 1:** added file-based installations, limited masking to exports, and listed admin access as not protected.
 
@@ -568,5 +597,13 @@ B3 and B4 still need a run with a hardware token before their pull requests open
 **Revision 25:**
 
 - Added the result of "Saving keeps the reference" with alpha 2.1 on the physical TPM, so every runbook test passed there (Phasing).
+
+**Revision 26:**
+
+- Described embedded mode of the OpenBao add-on as built (section 4): the source of the program, the key of embedded mode, the recovery key and the console commands.
+- Moved embedded mode from phase 4 to phase 2, and added it to the pull request list as O2.
+- Added the results of alpha 3 on Linux, Windows and macOS, and the two defects that it found (Phasing).
+- Partly answered open question 5, and added open question 11 about a provider that becomes available after it registers.
+- Updated the summary, the steps that need a person and section 7 for embedded mode.
 
 Claude Opus 5.5 the bot
