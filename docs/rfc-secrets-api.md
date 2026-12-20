@@ -459,6 +459,8 @@ Two things do not hold back the beta:
 - **Defects and hardware coverage.** The beta is there to find them. Testers can try hardware that no run covered yet during the beta, such as a Raspberry Pi or a hardware token for B3 and B4.
 - **Merges.** Beta releases come from the fork, like the alpha releases. The reviews of the pull requests continue in parallel.
 
+The feature freeze starts at the first release candidate, RC1, and not at the beta. So a beta release can still add a feature, and the releases from RC1 on fix only defects.
+
 ## Open questions
 
 1. **Device PINs.** Answered in Revision 7: `SunPKCS11` cannot use a YubiKey PIV or OpenSC token without a login, so `pkcs11` needs a PIN. A device PIN unlocks only its token, so rule 1 now permits it. On a host with a TPM and systemd, the TPM seals the PIN (B4). Otherwise openHAB reads it from a file that only openHAB may read.
@@ -623,6 +625,6 @@ Two things do not hold back the beta:
 
 **Revision 27:**
 
-- Added the criteria for the beta: all five phases built, with defects, hardware coverage and merges left to the beta (Phasing).
+- Added the criteria for the beta: all five phases built, with defects, hardware coverage and merges left to the beta, and the feature freeze at RC1 (Phasing).
 
 Claude Opus 5.5 the bot
