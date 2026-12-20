@@ -17,8 +17,9 @@ import org.eclipse.jdt.annotation.Nullable;
 import org.openhab.core.secrets.PlatformSecureStorage;
 
 /**
- * A backend of the {@link PlatformSecureStorage}. Backends are internal to core, so add-ons cannot register a backend
- * that does not use hardware.
+ * A backend of the {@link PlatformSecureStorage}. Backends are internal to core, so add-ons cannot register a backend.
+ * Every backend uses hardware except the <code>software</code> backend, which is not secure and needs a confirmation
+ * word in the configuration.
  *
  * @author Christopher Smith - Initial contribution
  */

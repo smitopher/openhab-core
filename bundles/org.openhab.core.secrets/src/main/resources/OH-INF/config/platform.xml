@@ -8,14 +8,17 @@
 	<config-description uri="system:secretsplatform">
 		<parameter name="backend" type="text">
 			<label>Backend</label>
-			<description>The hardware that seals the credentials of secrets add-ons. Without a backend, secrets add-ons
-				cannot
-				start.</description>
+			<description>The hardware that seals the credentials of secrets add-ons. Automatic uses the TPM of a Linux host with
+				systemd or of Windows 11, or the Secure Enclave of a Mac with Apple Silicon. A token with PKCS#11 needs its own
+				settings. Without a backend, secrets add-ons cannot start.</description>
+			<default>auto</default>
 			<options>
+				<option value="auto">Automatic: the TPM or Secure Enclave of this host</option>
 				<option value="systemd-creds">systemd-creds (TPM)</option>
 				<option value="pkcs11">PKCS#11 token (YubiKey PIV, HSM)</option>
 				<option value="cng">Windows TPM (CNG)</option>
 				<option value="secure-enclave">macOS Secure Enclave</option>
+				<option value="software">Software key: NOT SECURE, anyone with a copy of the user data can read every secret</option>
 			</options>
 			<limitToOptions>true</limitToOptions>
 		</parameter>
@@ -64,6 +67,14 @@
 				runs openHAB, and openHAB creates it on the first start.</description>
 			<default>openHAB Platform Secure Storage</default>
 			<advanced>true</advanced>
+		</parameter>
+		<parameter name="softwareConfirmation" type="text">
+			<label>Software Confirmation</label>
+			<description>Only for the software backend, which is NOT SECURE. No hardware protects its key, so anyone who can
+				read
+				the user data of openHAB, a backup included, can read every secret. Enter INSECURE to confirm that you
+				accept this.
+				Use it only to try the Secrets API on a host without a TPM, a Secure Enclave or a USB token.</description>
 		</parameter>
 	</config-description>
 

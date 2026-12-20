@@ -12,8 +12,14 @@
  */
 package org.openhab.core.secrets.internal.platform;
 
+import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
+import java.nio.file.LinkOption;
 import java.nio.file.Path;
+import java.security.GeneralSecurityException;
+import java.util.ArrayList;
 import java.util.Hashtable;
+import java.util.List;
 import java.util.Map;
 import java.util.function.BooleanSupplier;
 import java.util.function.Function;
@@ -22,6 +28,7 @@ import org.eclipse.jdt.annotation.NonNullByDefault;
 import org.eclipse.jdt.annotation.Nullable;
 import org.openhab.core.OpenHAB;
 import org.openhab.core.config.core.ConfigurableService;
+import org.openhab.core.secrets.PlatformKeyException;
 import org.openhab.core.secrets.PlatformSecureStorage;
 import org.osgi.framework.BundleContext;
 import org.osgi.framework.Constants;
@@ -38,7 +45,12 @@ import org.slf4j.LoggerFactory;
  * available on this host.
  * <p>
  * The service is registered by hand, because its registration depends on the configuration and on the host. Without
- * a configured and available backend, no service is registered, and secrets add-ons cannot start.
+ * an available backend, no service is registered, and secrets add-ons cannot start.
+ * <p>
+ * Without a configured backend, or with the backend <code>{@value #BACKEND_AUTO}</code>, the manager detects the
+ * hardware of the host, see {@link DetectedBackend}. It never detects <code>pkcs11</code>, which needs a library and a
+ * PIN, or the <code>software</code> backend, which is not secure. Once a detected backend holds sealed values, the
+ * manager records it and never detects another backend, because another backend cannot open those values.
  *
  * @author Christopher Smith - Initial contribution
  */
@@ -58,7 +70,14 @@ public class PlatformSecureStorageManager {
     static final String CONFIG_PKCS11_PIN_FILE = "pkcs11PinFile";
     static final String CONFIG_PKCS11_PIN_CREDENTIAL = "pkcs11PinCredential";
     static final String CONFIG_CNG_KEY_NAME = "cngKeyName";
+    static final String CONFIG_SOFTWARE_CONFIRMATION = "softwareConfirmation";
     static final String BACKEND_PROPERTY = "backend";
+    static final String BACKEND_AUTO = "auto";
+    static final String DETECTED_DIRECTORY = "detected";
+    static final String DETECTED_FILE = "backend";
+    // The order matters only on a host where more than one of them works, which no supported host is
+    static final List<String> DETECTED_BACKENDS = List.of(SystemdCredsBackend.ID, CngBackend.ID,
+            SecureEnclaveBackend.ID);
 
     private final Logger logger = LoggerFactory.getLogger(PlatformSecureStorageManager.class);
 
@@ -108,13 +127,16 @@ public class PlatformSecureStorageManager {
     private void apply(Map<String, Object> config) {
         unregister();
         String backendId = stringValue(config.get(CONFIG_BACKEND));
-        if (backendId == null) {
-            logger.debug("No platform secure storage backend is configured");
+        if (backendId == null || BACKEND_AUTO.equals(backendId)) {
+            applyDetected(config);
             return;
         }
         PlatformBackend backend = createBackend(backendId, config);
         if (backend == null) {
             logger.warn("Unknown platform secure storage backend '{}'", backendId);
+            return;
+        }
+        if (!moveSoftwareValues(backend)) {
             return;
         }
         String unavailableReason = backend.getUnavailableReason();
@@ -123,6 +145,10 @@ public class PlatformSecureStorageManager {
             logger.warn("Platform secure storage backend '{}' is not available: {}", backendId, unavailableReason);
             return;
         }
+        register(backendId, backend);
+    }
+
+    private void register(String backendId, PlatformBackend backend) {
         Hashtable<String, Object> properties = new Hashtable<>();
         properties.put(BACKEND_PROPERTY, backendId);
         try {
@@ -133,6 +159,119 @@ public class PlatformSecureStorageManager {
         }
         activeBackend = backend;
         logger.debug("Registered platform secure storage with backend '{}'", backendId);
+    }
+
+    private void applyDetected(Map<String, Object> config) {
+        Path detectedFile = sealedDirectory.resolveSibling(DETECTED_DIRECTORY).resolve(DETECTED_FILE);
+        String recordedId;
+        try {
+            recordedId = readRecordedBackend(detectedFile);
+        } catch (PlatformKeyException e) {
+            logger.warn("Cannot read the recorded platform secure storage backend in {}: {}", detectedFile,
+                    e.getMessage());
+            return;
+        }
+        List<String> reasons = new ArrayList<>();
+        for (String backendId : recordedId != null ? List.of(recordedId) : DETECTED_BACKENDS) {
+            String reason = probe(backendId, config);
+            if (reason == null) {
+                PlatformBackend backend = createBackend(backendId, config);
+                if (backend != null) {
+                    boolean recorded = recordedId != null;
+                    if (!recorded && Files.exists(softwareKeyFile(), LinkOption.NOFOLLOW_LINKS)) {
+                        if (!moveSoftwareValues(backend)) {
+                            return;
+                        }
+                        try {
+                            recordBackend(detectedFile, backendId);
+                            recorded = true;
+                        } catch (PlatformKeyException e) {
+                            logger.warn("Cannot record the platform secure storage backend in {}: {}", detectedFile,
+                                    e.getMessage());
+                        }
+                    }
+                    register(backendId, new DetectedBackend(backend, id -> recordBackend(detectedFile, id), recorded));
+                    return;
+                }
+            }
+            reasons.add(backendId + ": " + reason);
+        }
+        if (recordedId != null) {
+            logger.warn("The platform secure storage backend '{}' holds sealed values, but it is not available: {}."
+                    + " openHAB does not switch to another backend, because another backend cannot open the values.",
+                    recordedId, reasons.getFirst());
+        } else {
+            logger.debug("No hardware for the platform secure storage was found: {}", reasons);
+        }
+    }
+
+    private static void recordBackend(Path detectedFile, String backendId) throws PlatformKeyException {
+        PlatformFiles.write(detectedFile.getParent(), DETECTED_FILE, backendId.getBytes(StandardCharsets.US_ASCII));
+    }
+
+    private Path softwareKeyFile() {
+        return sealedDirectory.resolveSibling(SoftwareBackend.ID).resolve(SoftwareBackend.KEY_FILE_NAME);
+    }
+
+    /**
+     * Moves the values of the software backend to a hardware backend, if a software key exists.
+     *
+     * @return <code>false</code> if the move failed. The backend is then closed.
+     */
+    private boolean moveSoftwareValues(PlatformBackend backend) {
+        if (SoftwareBackend.ID.equals(backend.getBackendId())) {
+            return true;
+        }
+        SoftwareMigration.Result result = SoftwareMigration.run(sealedDirectory,
+                sealedDirectory.resolveSibling(SoftwareBackend.ID), backend);
+        String failure = result.failure();
+        if (failure != null) {
+            backend.close();
+            logger.warn("{}", failure);
+            return false;
+        }
+        if (result.moved() > 0) {
+            logger.info("Sealed {} values of the software backend again with the backend '{}', and deleted the"
+                    + " software key", result.moved(), backend.getBackendId());
+        }
+        return true;
+    }
+
+    private static @Nullable String readRecordedBackend(Path detectedFile) throws PlatformKeyException {
+        if (!Files.exists(detectedFile, LinkOption.NOFOLLOW_LINKS)) {
+            return null;
+        }
+        String backendId = new String(PlatformFiles.read(detectedFile, 64), StandardCharsets.US_ASCII).trim();
+        if (!DETECTED_BACKENDS.contains(backendId)) {
+            throw new PlatformKeyException("The file names the unknown backend '" + backendId + "'");
+        }
+        return backendId;
+    }
+
+    /**
+     * Checks whether the hardware of a backend exists, without creating a key or changing anything on the host.
+     *
+     * @return <code>null</code> if the hardware exists, otherwise the reason why not
+     */
+    private @Nullable String probe(String backendId, Map<String, Object> config) {
+        if (SystemdCredsBackend.ID.equals(backendId)) {
+            return createSystemdCredsBackend(config).getUnavailableReason();
+        }
+        try {
+            if (CngBackend.ID.equals(backendId)) {
+                try (CngProvider provider = cngOpener.open()) {
+                    // Fails without a TPM
+                    provider.getPlatformType();
+                }
+            } else if (SecureEnclaveBackend.ID.equals(backendId)) {
+                secureEnclaveOpener.open();
+            } else {
+                return "the backend is never detected";
+            }
+            return null;
+        } catch (GeneralSecurityException e) {
+            return Pkcs11Backend.describe(e);
+        }
     }
 
     private @Nullable PlatformBackend createBackend(String backendId, Map<String, Object> config) {
@@ -151,6 +290,10 @@ public class PlatformSecureStorageManager {
         }
         if (CngBackend.ID.equals(backendId)) {
             return new CngBackend(stringValue(config.get(CONFIG_CNG_KEY_NAME)), sealedDirectory, cngOpener);
+        }
+        if (SoftwareBackend.ID.equals(backendId)) {
+            return new SoftwareBackend(stringValue(config.get(CONFIG_SOFTWARE_CONFIRMATION)), sealedDirectory,
+                    sealedDirectory.resolveSibling(SoftwareBackend.ID));
         }
         if (SecureEnclaveBackend.ID.equals(backendId)) {
             return new SecureEnclaveBackend(sealedDirectory, sealedDirectory.resolveSibling(SecureEnclaveBackend.ID),

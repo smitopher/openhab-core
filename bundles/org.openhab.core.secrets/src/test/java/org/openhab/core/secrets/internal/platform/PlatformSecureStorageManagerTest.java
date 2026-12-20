@@ -18,10 +18,12 @@ import static org.mockito.Mockito.*;
 
 import java.io.IOException;
 import java.math.BigDecimal;
+import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.attribute.PosixFileAttributeView;
 import java.nio.file.attribute.PosixFilePermissions;
+import java.security.GeneralSecurityException;
 import java.util.ArrayList;
 import java.util.Dictionary;
 import java.util.HashMap;
@@ -112,9 +114,7 @@ public class PlatformSecureStorageManagerTest {
     }
 
     @Test
-    public void registersNothingWithoutBackend() {
-        createManager(Map.of());
-        createManager(Map.of(PlatformSecureStorageManager.CONFIG_BACKEND, " "));
+    public void registersNothingForAnUnknownBackend() {
         createManager(Map.of(PlatformSecureStorageManager.CONFIG_BACKEND, "plaintext-file"));
 
         verify(bundleContext, never()).registerService(eq(PlatformSecureStorage.class),
@@ -131,11 +131,142 @@ public class PlatformSecureStorageManagerTest {
                 any(PlatformSecureStorage.class), any());
     }
 
+    private Path detectedFile() {
+        return tempDir.resolve(PlatformSecureStorageManager.DETECTED_DIRECTORY)
+                .resolve(PlatformSecureStorageManager.DETECTED_FILE);
+    }
+
+    private PlatformSecureStorage registeredStorage() {
+        ArgumentCaptor<PlatformSecureStorage> storage = ArgumentCaptor.forClass(PlatformSecureStorage.class);
+        verify(bundleContext).registerService(eq(PlatformSecureStorage.class), storage.capture(), any());
+        return storage.getValue();
+    }
+
+    private void verifyNothingRegistered() {
+        verify(bundleContext, never()).registerService(eq(PlatformSecureStorage.class),
+                any(PlatformSecureStorage.class), any());
+    }
+
+    @Test
+    public void detectsTheHardwareWithoutCreatingAKeyAndRecordsItOnceAValueIsSealed() throws Exception {
+        credentialsDirectory = null;
+
+        createManager(Map.of());
+
+        PlatformSecureStorage storage = registeredStorage();
+        assertEquals(CngBackend.ID, storage.getBackendId());
+        assertTrue(cngProvider.createdKeys.isEmpty());
+        assertFalse(Files.exists(detectedFile()));
+
+        assertTrue(storage.load("org.openhab.secrets.openbao").isEmpty());
+        assertFalse(Files.exists(detectedFile()));
+
+        storage.store("org.openhab.secrets.openbao", "s3cr3t".getBytes(StandardCharsets.UTF_8));
+
+        assertEquals(1, cngProvider.createdKeys.size());
+        assertEquals(CngBackend.ID, Files.readString(detectedFile()));
+    }
+
+    @Test
+    public void detectsTheSecureEnclaveWithTheAutomaticSetting() {
+        credentialsDirectory = null;
+        cngProvider.openFailure = new GeneralSecurityException("not Windows");
+
+        createManager(Map.of(PlatformSecureStorageManager.CONFIG_BACKEND, PlatformSecureStorageManager.BACKEND_AUTO));
+
+        assertEquals(SecureEnclaveBackend.ID, registeredStorage().getBackendId());
+        assertEquals(0, secureEnclaveProvider.createdKeys);
+    }
+
+    @Test
+    public void detectsSystemdCredsFirst() {
+        createManager(Map.of());
+
+        assertEquals(SystemdCredsBackend.ID, registeredStorage().getBackendId());
+    }
+
+    @Test
+    public void detectsNothingWithoutHardware() {
+        credentialsDirectory = null;
+        cngProvider.openFailure = new GeneralSecurityException("not Windows");
+        secureEnclaveProvider.openFailure = new GeneralSecurityException("not macOS");
+
+        createManager(Map.of());
+
+        verifyNothingRegistered();
+    }
+
+    @Test
+    public void usesOnlyTheRecordedBackend() throws IOException {
+        Files.createDirectories(detectedFile().getParent());
+        Files.writeString(detectedFile(), CngBackend.ID);
+
+        createManager(Map.of());
+
+        assertEquals(CngBackend.ID, registeredStorage().getBackendId());
+    }
+
+    @Test
+    public void neverSwitchesFromAnUnavailableRecordedBackend() throws IOException {
+        Files.createDirectories(detectedFile().getParent());
+        Files.writeString(detectedFile(), SecureEnclaveBackend.ID);
+        secureEnclaveProvider.openFailure = new GeneralSecurityException("not macOS");
+
+        createManager(Map.of());
+
+        verifyNothingRegistered();
+    }
+
+    @Test
+    public void detectsNothingWithADamagedRecord() throws IOException {
+        Files.createDirectories(detectedFile().getParent());
+        Files.writeString(detectedFile(), SoftwareBackend.ID);
+
+        createManager(Map.of());
+
+        verifyNothingRegistered();
+    }
+
+    @Test
+    public void movesTheValuesOfTheSoftwareBackendToTheConfiguredHardware() throws Exception {
+        SoftwareBackend software = new SoftwareBackend(SoftwareBackend.CONFIRMATION_WORD, tempDir.resolve("platform"),
+                tempDir.resolve(SoftwareBackend.ID));
+        assertNull(software.getUnavailableReason());
+        software.store("org.openhab.secrets.openbao", "s3cr3t".getBytes(StandardCharsets.UTF_8));
+        software.close();
+
+        createManager(Map.of(PlatformSecureStorageManager.CONFIG_BACKEND, SecureEnclaveBackend.ID));
+
+        PlatformSecureStorage storage = registeredStorage();
+        assertEquals(SecureEnclaveBackend.ID, storage.getBackendId());
+        assertEquals("s3cr3t",
+                new String(storage.load("org.openhab.secrets.openbao").orElseThrow(), StandardCharsets.UTF_8));
+        assertFalse(Files.exists(tempDir.resolve(SoftwareBackend.ID)));
+    }
+
+    @Test
+    public void movesTheValuesOfTheSoftwareBackendToDetectedHardwareAndRecordsIt() throws Exception {
+        credentialsDirectory = null;
+        SoftwareBackend software = new SoftwareBackend(SoftwareBackend.CONFIRMATION_WORD, tempDir.resolve("platform"),
+                tempDir.resolve(SoftwareBackend.ID));
+        assertNull(software.getUnavailableReason());
+        software.store("org.openhab.secrets.openbao", "s3cr3t".getBytes(StandardCharsets.UTF_8));
+        software.close();
+
+        createManager(Map.of());
+
+        PlatformSecureStorage storage = registeredStorage();
+        assertEquals(CngBackend.ID, storage.getBackendId());
+        assertEquals(CngBackend.ID, Files.readString(detectedFile()));
+        assertEquals("s3cr3t",
+                new String(storage.load("org.openhab.secrets.openbao").orElseThrow(), StandardCharsets.UTF_8));
+    }
+
     @Test
     public void unregistersOnChangeAndDeactivation() {
         PlatformSecureStorageManager manager = createManager(SYSTEMD_CREDS);
 
-        manager.modified(Map.of());
+        manager.modified(Map.of(PlatformSecureStorageManager.CONFIG_BACKEND, "plaintext-file"));
 
         verify(registration).unregister();
 
@@ -240,6 +371,25 @@ public class PlatformSecureStorageManagerTest {
 
         verify(bundleContext, never()).registerService(eq(PlatformSecureStorage.class),
                 any(PlatformSecureStorage.class), any());
+    }
+
+    @Test
+    public void registersTheSoftwareBackendOnlyWithTheConfirmationWord() {
+        createManager(Map.of(PlatformSecureStorageManager.CONFIG_BACKEND, SoftwareBackend.ID));
+
+        verify(bundleContext, never()).registerService(eq(PlatformSecureStorage.class),
+                any(PlatformSecureStorage.class), any());
+
+        PlatformSecureStorageManager manager = createManager(
+                Map.of(PlatformSecureStorageManager.CONFIG_BACKEND, SoftwareBackend.ID,
+                        PlatformSecureStorageManager.CONFIG_SOFTWARE_CONFIRMATION, SoftwareBackend.CONFIRMATION_WORD));
+
+        ArgumentCaptor<PlatformSecureStorage> storage = ArgumentCaptor.forClass(PlatformSecureStorage.class);
+        verify(bundleContext).registerService(eq(PlatformSecureStorage.class), storage.capture(), any());
+        assertEquals(SoftwareBackend.ID, storage.getValue().getBackendId());
+        assertTrue(Files.isRegularFile(tempDir.resolve(SoftwareBackend.ID).resolve(SoftwareBackend.KEY_FILE_NAME)));
+
+        manager.deactivate();
     }
 
     @Test

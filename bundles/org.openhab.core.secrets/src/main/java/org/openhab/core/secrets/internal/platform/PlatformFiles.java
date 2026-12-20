@@ -74,12 +74,22 @@ final class PlatformFiles {
      * @return the number of sealed values, or 0 if the directory does not exist
      */
     static long countSealedValues(Path directory) throws IOException {
+        return listSealedValues(directory).size();
+    }
+
+    /**
+     * Lists the names of the sealed values in a directory, see {@link #countSealedValues(Path)}.
+     *
+     * @return the names, or an empty list if the directory does not exist
+     */
+    static List<String> listSealedValues(Path directory) throws IOException {
         if (!Files.isDirectory(directory, LinkOption.NOFOLLOW_LINKS)) {
-            return 0;
+            return List.of();
         }
         try (Stream<Path> files = Files.list(directory)) {
             return files.filter(path -> Files.isRegularFile(path, LinkOption.NOFOLLOW_LINKS))
-                    .filter(path -> isValidName(String.valueOf(path.getFileName()))).count();
+                    .map(path -> String.valueOf(path.getFileName())).filter(PlatformFiles::isValidName).sorted()
+                    .toList();
         }
     }
 
