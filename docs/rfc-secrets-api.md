@@ -13,12 +13,12 @@ ${ENCRYPTED:openbao/vault:v1:AbC...}  # ciphertext kept in the configuration, de
 
 Core supplies the references, the SPIs, masking in exports and a hardware-backed store for the credentials of the secrets add-on. Add-ons of a new `secrets` type store and encrypt the secrets. The first one is [OpenBao](https://openbao.org/), the open-source fork of HashiCorp Vault.
 
-Phase 1 is code complete, with all four platform backends. Phase 2, the OpenBao add-on, is built, with an external and an embedded mode. In embedded mode the add-on runs its own OpenBao server, so a user needs no OpenBao administration. Test releases passed on Linux with a physical TPM, on Windows 11 with a TPM, on an Apple Silicon Mac and in Docker. [Phasing](#phasing) lists the pull requests and the test results.
+Phase 1 is code complete, with all four platform backends. Phase 2, the OpenBao add-on, is built, with an external and an embedded mode. In embedded mode the add-on runs its own OpenBao server, so a user needs no OpenBao administration. Since alpha 4, core finds the TPM or the Secure Enclave by itself and embedded mode is the default, so such a host needs no settings. Test releases passed on Linux with a physical TPM, on Windows 11 with a TPM, on an Apple Silicon Mac and in Docker. [Phasing](#phasing) lists the pull requests and the test results.
 
 ## Rules
 
 1. **No plaintext secrets anywhere, no fallback.** Secret values exist in plaintext only in openHAB's memory at runtime. Nothing is stored, supplied or backed up in plaintext, including the credentials openHAB uses to reach the secrets store. A device PIN is the one exception: it unlocks a single hardware token and is useless without that token. On a host with a TPM and systemd, the TPM seals the PIN too, so no plaintext PIN file exists.
-1. **Hardware where it cannot be avoided.** Unattended startup needs a key that is never stored in plaintext. Only hardware can hold such a key: a TPM, a USB token, a secure element or a Secure Enclave. A host without one of these cannot use the secrets API with a supported setup. SoftHSM2 can stand in for the hardware, but it is not supported, and [Platform support](#platform-support) explains what it does not protect.
+1. **Hardware where it cannot be avoided.** Unattended startup needs a key that is never stored in plaintext. Only hardware can hold such a key: a TPM, a USB token, a secure element or a Secure Enclave. A host without one of these cannot use the secrets API with a supported setup. On such a host, the `software` backend of core or SoftHSM2 can stand in for the hardware. Neither is supported, and [Platform support](#platform-support) explains what they do not protect. Core uses the `software` backend only after the user types a confirmation word, and it never chooses that backend by itself, so the backend is no fallback.
 1. **Opt-in.** Existing configuration, including `${ENV:NAME}`, continues to work as before. A user who does not use the secrets API loses nothing.
 
 ## Related discussion
@@ -51,7 +51,7 @@ openHAB cannot be zero-knowledge: bindings must send the real password to the de
 | ------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | REST, YAML/DSL export, logs                       | Values are never returned or logged. Literal `password` values are masked in exports.                                                                                                                                                                                              |
 | `userdata`, ConfigAdmin, `$OPENHAB_CONF`, backups | Only references and ciphertext.                                                                                                                                                                                                                                                    |
-| Credentials for the secrets store                 | Sealed by hardware on the host, useless when copied. With SoftHSM2, which is not supported, a copy of its token files and its PIN file opens them.                                                                                                                                 |
+| Credentials for the secrets store                 | Sealed by hardware on the host, useless when copied. With the `software` backend, which is not supported, a copy of `userdata` opens them. With SoftHSM2, which is not supported either, a copy of its token files and its PIN file opens them.                                                                                                                                 |
 | JVM memory, other bundles                         | **Not protected.** OSGi does not isolate bundles, and Java no longer has a Security Manager. Installed add-ons are trusted.                                                                                                                                                        |
 | Admin access                                      | **Not protected.** An admin can build a Thing or rule that sends a resolved secret anywhere.                                                                                                                                                                                       |
 | Theft of the whole device                         | **Not protected.** openHAB starts unattended, so a thief who takes the device with its TPM and disk can start it and read every secret. The same is true for a token together with its PIN. Binding to measured-boot PCRs stops only a different operating system or a moved disk. |
@@ -154,6 +154,25 @@ Core does not permit these sources:
 - passphrases, and keys in files or environment variables, because they are plaintext
 - external helper scripts, because core cannot check what they do
 
+The `software` backend below is the one exception to this list, and it is not secure.
+
+**Automatic detection.** The setting `backend` defaults to `auto`. Core then probes `systemd-creds`, `cng` and `secure-enclave`, in this order, and uses the first one that is available. A probe creates no key, because the secrets bundle runs on every openHAB host, also where nobody uses the secrets API. The backend creates its key when a secrets add-on first stores a value.
+
+When the backend first stores a value or loads an existing one, core records its id in `userdata/secrets/detected/backend`. From then on, core uses only the recorded backend, because another backend cannot open its values. Detection never picks `pkcs11`, which needs a token library and a PIN, or `software`.
+
+**The `software` backend is NOT SECURE.** It keeps a P-256 key in the file `userdata/secrets/software/key` and uses the envelope format of `pkcs11`. No hardware protects the key, so anyone with a copy of `userdata`, a backup included, can open every sealed value. It does not meet rules 1 and 2, and it is not supported.
+
+Core uses the `software` backend only when the setting `backend` is `software` and the setting `softwareConfirmation` holds the typed word `INSECURE`. It then logs a warning at every start. The backend exists because testers without hardware asked for a way to try the secrets API. SoftHSM2 protects no more, and it is harder to configure.
+
+**From software to hardware.** When a host that used the `software` backend later uses a writable hardware backend, core moves the values once, so the user does not enter them again. All backends keep their sealed values in the same folder, so the move works in steps that can repeat after a crash:
+
+1. Core checks that the software key opens every sealed value, so it never moves the values of another backend.
+1. It renames the folder of the sealed values, so the hardware backend starts with an empty folder.
+1. It seals every value again with the hardware backend.
+1. It deletes the software key, and then the renamed folder.
+
+If openHAB stops during step 3, the next start repeats step 3. A read-only backend such as `systemd-creds` cannot take the values. Core then logs which folders to delete and uses the backend, which never reads the software values.
+
 - `systemd-creds` reads `$CREDENTIALS_DIRECTORY/<name>`. The plaintext does not show the seal type, so the backend also reads the encrypted copy. Its header must show that only the TPM protects the key. systemd's own `/etc/credstore.encrypted` is readable only by root, so the encrypted copies go in `/etc/credstore.openhab` by default. Root owns that directory, and the openhab user can read it. The unit names the path: `LoadCredentialEncrypted=<name>:/etc/credstore.openhab/<name>`.
 - A credential bound to boot measurements (PCRs) breaks when they change. The default, PCR 7, changes when the Secure Boot keys or the revocation list change, and a PCR that measures the kernel changes with every kernel update. A signed PCR policy (`systemd-creds encrypt --tpm2-public-key=`) survives updates, and the backend accepts its seal types. Keep the signing key offline or in hardware, because a signing key on disk lets anyone sign a policy for a changed system.
 - `pkcs11` uses envelope encryption with an EC key on the token. Each value gets a new ephemeral EC key. ECDH with the token key runs on the token, and HKDF-SHA256 turns the result into an AES-256-GCM key. The associated data binds each blob to its header and its name, and the format has a version. The backend does not support RSA keys, because `SunPKCS11` in Java 21 has no RSA-OAEP.
@@ -197,14 +216,17 @@ The OpenBao add-on:
 - **Private settings.** Declarative Services copies the configuration of a component into its service properties, which every bundle and the Karaf console can read. The add-on settings can hold a wrapping token, so the add-on registers its providers itself, without service properties. Every secrets add-on must keep its settings out of its service properties.
 - **Transport.** The add-on requires `https`, except for a loopback address such as a local dev server. It never sends a request to a loopback address through a system proxy.
 - **External mode.** It connects to an OpenBao server the user runs. The add-on uses only the API OpenBao shares with HashiCorp Vault, so Vault may also work. That is not a promise.
-- **Embedded mode.** The add-on runs `bao server` itself, the way the Matter binding runs matter.js. The setting `mode` selects it, and external mode stays the default.
+- **Embedded mode.** The add-on runs `bao server` itself, the way the Matter binding runs matter.js. The setting `mode` selects it. Embedded mode is the default since alpha 4, and the add-on starts without saved settings.
   - **The program.** The add-on uses the path in the setting `baoPath`, then `bao` on the `PATH`. Without either, it downloads OpenBao 2.7.4 from the OpenBao releases on GitHub and checks the archive against SHA-256 hashes in the add-on. A maintainer verifies the signature of the OpenBao checksums once, when a new version goes into the add-on. The add-on seals the hash of the extracted program and checks the program at every start.
-  - **The server.** It listens only on `127.0.0.1`, on the port in the setting `port` (default 8210) and the next port for its cluster address. It uses Raft storage in `userdata/openbao`, which OpenBao encrypts. The web UI is off. Only the account that runs openHAB can open the folder: mode 700 on Linux and macOS, and one access entry for that account on Windows.
+  - **The server.** It listens only on `127.0.0.1`, on the port in the setting `port` (default 8210) and the next port for its cluster address. It uses Raft storage in `userdata/openbao`, which OpenBao encrypts. The web UI is off unless the setting `webUi` is on, and it then listens only on `127.0.0.1` too. Only the account that runs openHAB can open the folder: mode 700 on Linux and macOS, and one access entry for that account on Windows.
   - **One key in hardware.** Platform secure storage holds one 32-byte key of embedded mode, `org.openhab.secrets.openbao.embedded`. A writable backend (`pkcs11`, `cng` or `secure-enclave`) creates it. With the read-only `systemd-creds` backend, root seals 32 random bytes once as this credential. The key seals the files in `userdata/openbao` that hold the unseal key, the AppRole credentials, the recovery key and the hash of the program, with AES-256-GCM.
-  - **First start:** the add-on initializes OpenBao with one key share. It saves the sealed unseal key and root token before it does anything else. Then it mounts KV v2 and Transit with a derived key, creates a policy and an AppRole role that accepts logins only from `127.0.0.1`, and revokes the root token. An interrupted setup continues at the next start, because the root token stays sealed until the setup ends. After the setup, the add-on uses the same AppRole client as in external mode.
+  - **First start:** the add-on initializes OpenBao with one key share. The initialization can take 10 seconds, because Raft elects a leader first, so the add-on waits up to 2 minutes for the answer. It saves the sealed unseal key and root token before it does anything else. Then it mounts KV v2 and Transit with a derived key, creates a policy and an AppRole role that accepts logins only from `127.0.0.1`, enables the `userpass` login for people, and revokes the root token. An interrupted setup continues at the next start, because the root token stays sealed until the setup ends. After the setup, the add-on uses the same AppRole client as in external mode.
   - **The recovery key** is the unseal key. It stays sealed until an admin runs `openhab:openbao recovery` in the console, which shows it once and deletes openHAB's copy. openHAB never logs it. Until the admin runs the command, the add-on logs a warning at every start.
   - **Every start:** the add-on first checks that the key opens the sealed state. A key from other hardware stops the start before the add-on downloads or writes anything. Then the add-on starts the server and unseals it, unattended. When the server stops, the add-on starts it again after 30 seconds.
-  - **Managing values.** No person has a token for the embedded server. Until the Main UI page of section 7 exists, the console commands `openhab:openbao put`, `remove`, `list` and `encrypt` manage the values. `put` and `encrypt` read the value twice with hidden input. So the value does not appear on the command line, in the console history or in a log.
+  - **The audit log.** The server writes every request to `userdata/openbao/audit.log`, with mode 600. OpenBao writes a hash instead of each secret value. The add-on declares the log in the server configuration, because OpenBao 2.7.4 refuses to enable an audit device through its API. The log is not rotated yet, and OpenBao refuses every request when it cannot write the log, for example on a full disk.
+  - **Managing values.** Until the Main UI page of section 7 exists, the console commands `openhab:openbao put`, `remove`, `list` and `encrypt` manage the values. `put` and `encrypt` read the value twice with hidden input. So the value does not appear on the command line, in the console history or in a log.
+  - **Logins for people.** `openhab:openbao user <name>` creates a `userpass` login with a password, which the command reads twice with hidden input. A person gets the policy `people`: read, write and delete under the KV prefix of openHAB, and Transit encrypt, but no decrypt. So a person cannot turn an `${ENCRYPTED:}` value from a file back into plaintext. openHAB's own policy may create users only with the policy `people`, so a stolen openHAB credential cannot create a login with more rights than openHAB has. OpenBao compares a list parameter as a whole, so the policy allows the value `[["people"], "people"]`, and a test showed that OpenBao refuses `["people", "root"]`, `"people,root"`, an empty list and the parameter `policies`. A login has no MFA yet, see open question 12.
+  - **Reset.** `openhab:openbao reset` deletes every secret of the embedded server, its recovery key, its users and its audit log, after the user types `RESET`. It keeps a downloaded program. With a writable backend, it also replaces the key of embedded mode, and with `systemd-creds`, the key that root sealed stays. The add-on then creates the server again. A server that alpha 3 created has no `userpass` login, so the `user` command tells the user to reset it first.
   - **New host** (not built). The plan: restore `userdata`, unseal once with the recovery key, and seal again with the new hardware. The add-on also needs a new `secret_id` then, which takes OpenBao's `generate-root` flow. Until then, the answer to a key from other hardware is to delete `userdata/openbao` and enter the secrets again.
 
 #### Why OpenBao
@@ -265,7 +287,7 @@ A provider implements only the SPI in section 2. Most stores fit it:
 
 | Provider                  | List | Write and delete | Management URL                 |
 | ------------------------- | ---- | ---------------- | ------------------------------ |
-| OpenBao                   | yes  | yes              | OpenBao web UI (external mode) |
+| OpenBao                   | yes  | yes              | OpenBao web UI                 |
 | Bitwarden Secrets Manager | yes  | yes              | Bitwarden web vault            |
 | Docker or Kubernetes      | yes  | no               | none                           |
 | 1Password Connect         | yes  | yes              | 1Password                      |
@@ -287,7 +309,7 @@ For a read-only provider, the page shows the names and says that the values are 
 - openHAB does not proxy or embed that UI. A proxy would make openHAB a path into the store, and would mix the logins of openHAB and the store.
 - The user signs in to the store as a person, with a policy for people, for example by user name and password or OIDC in OpenBao. openHAB's own credentials stay sealed in hardware, and no user ever receives them. The audit log of the store records who read which value.
 - The documentation of each provider add-on says where openHAB keeps its secrets, for example `kv/openhab/<name>` in OpenBao. The user then needs only one page of the store's UI.
-- In embedded mode, the OpenBao web UI is off and the add-on gives no management URL. No person signs in to the embedded server. Until the Main UI page exists, the console commands of section 4 manage the values.
+- In embedded mode, the setting `webUi` turns the OpenBao web UI on, on `127.0.0.1` only, and `openhab:openbao user` adds a person with the policy `people` (section 4). The add-on gives no management URL in embedded mode, because a link to `127.0.0.1` fails on another computer. Until the Main UI page exists, the console commands of section 4 manage the values.
 
 ## Platform support
 
@@ -299,9 +321,9 @@ For a read-only provider, the page shows the names and says that the values are 
 | Podman with Quadlet           | as Docker                                                          | Open question 3                                                                                                                                                                       |
 | Windows                       | `cng`                                                              | Supported on Windows 11 with a TPM 2.0 only. openHAB runs as a Windows service, as `NT SERVICE\openHAB` or LocalSystem, because the key belongs to that account.                      |
 | macOS                         | `secure-enclave`                                                   | Supported on Apple Silicon only. Intel Macs have no TPM, and only Intel Macs with a T2 chip have a Secure Enclave.                                                                    |
-| No qualifying hardware        | `pkcs11` with SoftHSM2, not supported                              | Works, but the keys and the PIN are files on disk. See below.                                                                                                                         |
+| No qualifying hardware        | `software`, or `pkcs11` with SoftHSM2, not supported               | Works, but the keys and the PIN are files on disk. See below.                                                                                                                         |
 
-**SoftHSM2 when no supported hardware exists.** On a host without a TPM, a USB token, a secure element or a Secure Enclave, the `pkcs11` backend can use SoftHSM2, a software token. This setup can work, but it is not supported, and it does not meet rules 1 and 2. SoftHSM2 keeps its keys in files, and no hardware seals its PIN, so the PIN is a file too. Anyone who copies both, for example in a backup, can open every sealed value. Core cannot tell SoftHSM2 from a hardware token through PKCS#11 (section 3), so it cannot refuse it. Use SoftHSM2 only when no supported hardware is available, and keep its token directory and its PIN file out of backups.
+**No supported hardware.** On a host without a TPM, a USB token, a secure element or a Secure Enclave, core offers the `software` backend (section 3). Anyone with a copy of `userdata` can open its values. Use it only to try the secrets API, with test values. When the host gets hardware later, core moves the values to it. The `pkcs11` backend can also use SoftHSM2, a software token. This setup can work, but it is not supported, and it does not meet rules 1 and 2. SoftHSM2 keeps its keys in files, and no hardware seals its PIN, so the PIN is a file too. Anyone who copies both, for example in a backup, can open every sealed value. Core cannot tell SoftHSM2 from a hardware token through PKCS#11 (section 3), so it cannot refuse it. Use SoftHSM2 only when no supported hardware is available, and keep its token directory and its PIN file out of backups.
 
 A manual test ran B3 with SoftHSM 2.6.1 and OpenJDK 21 on Ubuntu 26.04 in WSL on Windows 11. WSL has no TPM, so the backend used a PIN file. The results:
 
@@ -363,7 +385,7 @@ On Windows 11, the tests found these owners: `NT SERVICE\openHAB` for the virtua
 
 | Phase | Scope                                                                                                                                                                                                                                                                        |
 | ----- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| 1     | `VariableResolver`, `SecretProvider`, `EncryptionProvider` and `SecretService`. `PlatformSecureStorage` with `systemd-creds`, `pkcs11`, `cng` and `secure-enclave`. The `secrets` add-on type. Resolution for Thing and channel configuration. Validation and logging fixes. |
+| 1     | `VariableResolver`, `SecretProvider`, `EncryptionProvider` and `SecretService`. `PlatformSecureStorage` with `systemd-creds`, `pkcs11`, `cng` and `secure-enclave`, automatic detection and the `software` backend. The `secrets` add-on type. Resolution for Thing and channel configuration. Validation and logging fixes. |
 | 2     | OpenBao add-on, external and embedded mode, KV and Transit.                                                                                                                                                                                                                  |
 | 3     | `/rest/secrets`, export masking, console commands, `SecretStore` and per-add-on scoping, OAuth migration.                                                                                                                                                                    |
 | 4     | Resolution for module handlers, profiles and services.                                                                                                                                                                                                                       |
@@ -389,8 +411,10 @@ Phase 1 is a stack of small pull requests. Each one builds and passes its tests 
 | B4 | Read the `pkcs11` PIN from a TPM-sealed credential             | B3         | Done, opens after B3            |
 | B5 | Add the `cng` backend for Windows                              | B4         | Done, opens after B4            |
 | B6 | Add the `secure-enclave` backend for macOS                     | B5         | Done, opens after B5            |
+| B7 | Detect hardware, and add the `software` backend                | B6         | Done, opens after B6            |
 | O1 | Add the OpenBao add-on, in openhab-addons                      | B1, B2, C2 | Done, opens after B1, B2 and C2 |
 | O2 | Add embedded mode to the OpenBao add-on, in openhab-addons     | O1         | Done, opens after O1            |
+| O3 | Add a reset, the web UI and people logins, in openhab-addons   | O2, B7     | Done, opens after O2 and B7     |
 
 The unit tests of B2, B3, B4, B5 and B6 use software stand-ins for the TPM, the token, CNG and the Secure Enclave. B5 also passed a manual test with a TPM 2.0 on Windows 11, and B6 with the Secure Enclave of an M2 Mac on macOS 27.3. B3 passed a manual test with SoftHSM2, which is a software token, and B6 with the OpenBao add-on passed the same test in Docker containers ([Platform support](#platform-support)). Alpha 2 ran the whole stack on Windows, macOS and in Docker (below). The branches of the pull requests that are not open yet are on the fork `smitopher/openhab-core`, and the OpenBao add-on is on `smitopher/openhab-addons`.
 
@@ -440,6 +464,31 @@ The run found two defects, and O2 now fixes both:
 
 The run also showed a limit of the SPI. The OpenBao provider registers while the embedded server starts, so a Thing that the framework initializes then fails with `UNAVAILABLE`. A provider cannot report that it became available, so the Thing waits for the next retry of the framework. After a restart on Windows, the server was ready after 53 seconds, and the Thing started after 97 seconds. Open question 11 asks how to close this gap.
 
+**Alpha 4.** It is the alpha 3 release with the secrets bundle of B7 and the OpenBao add-on of O3. On 2026-12-20, it ran as an upgrade of the alpha 3 installations on Linux and Windows, which kept their secrets and their embedded servers. On both platforms, these checks passed:
+
+- The upgrade started the server without a new initialization or download, and the secrets of alpha 3 resolved.
+- With `backend=auto`, core detected the backend of the host.
+- A reset with a wrong word deleted nothing. A reset with `RESET` deleted the secrets, created the server again without a download, and the Things waited for their secrets.
+- `openhab:openbao user` showed only `*`, and the login with the password worked, while a wrong password failed.
+- After the reset, an old `${ENCRYPTED:}` value failed, and a new one decrypted.
+- The web UI answered on `127.0.0.1` with `webUi=true`, refused a connection on the LAN address, and was gone with `webUi=false`.
+- A restart unsealed the server without a new initialization.
+
+The platforms:
+
+- **Linux** with the physical TPM and `systemd-creds`, next to the production openHAB. 21 of 23 checks passed on the first run. The 2 failures were faults of the test script, and the checks passed after the fix. The audit log had mode 600 and held no secret value. Without `INSECURE`, core refused the `software` backend. With `INSECURE`, it logged the warning. The add-on then created a new key of embedded mode with the `software` backend, and it refused that key, because only the key that the TPM seals opens the existing server.
+- **Windows 11** with a TPM and `cng`, as `NT SERVICE\openHAB`. 17 of 18 checks passed. The failure was a fault of the test script, and the corrected check passed: an administrator could not read the files in `userdata\openbao`, including the files that the reset created.
+- **macOS 27.3** on an M2 Mac with `secure-enclave`, only a manual test of a new installation without settings. Detection, the first start, a login and a reset worked.
+
+The run found two defects, and B7 and O3 now fix both:
+
+- On a new installation, the add-on did nothing, because its component needed saved settings. Embedded mode is the default, so the add-on now starts without them.
+- With `backend=auto` and a recorded backend, core ignored a software key that was left behind, and it said nothing. With `backend=systemd-creds` set, the same files stopped the backend. Both now log which folders to delete and use the backend.
+
+The review before alpha 4 also found that the first initialization of the embedded server can take as long as the add-on waited for it. A lost answer would lose the unseal key. No run lost a key, and O3 now waits up to 2 minutes.
+
+Not tested: the move of software values to a TPM or a Secure Enclave on real hardware, which only unit tests cover, and the `software` backend on Windows and macOS.
+
 B3 and B4 still need a run with a hardware token before their pull requests open. No run so far updated the kernel or the firmware between the sealing and the use of a credential.
 
 **Container images for the alpha.** Alpha images for Docker and Kubernetes go to the GitHub Container Registry of the fork, `ghcr.io/smitopher/`, and not to Docker Hub. The image names do not contain `openhab`, and each image has a label that marks it as an unofficial test build of unmerged code. So nobody can mistake an alpha image for the official `openhab/openhab` images. Run an alpha image next to a production openHAB, not in its place, and use test passwords only. The alpha 2 image is `ghcr.io/smitopher/secrets-alpha:2`, for x86-64 only. It adds OpenSC and `libykcs11` for USB tokens, and it does not contain SoftHSM2.
@@ -474,6 +523,7 @@ The feature freeze starts at the first release candidate, RC1, and not at the be
 1. **OpenBao's Kubernetes auth method.** In a Kubernetes pod, the add-on could log in to OpenBao with the service account token of the pod, through the `kubernetes` auth method of OpenBao. Then no `secret_id`, no PIN file and no USB token exist. The cluster issues the token for one pod and one audience, and replaces it about every hour. But the token is a bearer token in a file that the pod can read, and the cluster protects it, not hardware. Does rule 1 permit it on Kubernetes?
 1. **Leased secrets.** OpenBao's Databases, LDAP, RabbitMQ and Kubernetes engines create credentials that expire, and OpenBao renews or rotates them. A Thing configuration holds a fixed value. These engines need lease renewal and a way to give the new value to the handler. For example, the framework could initialize the Thing again. Is this worth a later phase? Phase 2 covers only KV and Transit.
 1. **A provider that becomes available.** The framework tries a held Thing again when a provider registers or goes away, and after its retry delay. A provider that registers before its store is ready cannot report the moment when the store becomes ready. Should `SecretProvider` get a way to report a change of its availability, or should a provider register only when its store is ready? With a later registration, the console commands and the status of the provider need another way to work while the store starts.
+1. **MFA for people in embedded mode.** A person logs in to the embedded server with a password only. OpenBao offers MFA, but openHAB's policy would then need the identity endpoints of OpenBao, which give more rights than openHAB needs today. The server listens only on `127.0.0.1`, so a login needs access to the host or a tunnel first. Is a password enough, or should the add-on configure MFA?
 
 **Revision 1:** added file-based installations, limited masking to exports, and listed admin access as not protected.
 
@@ -622,6 +672,13 @@ The feature freeze starts at the first release candidate, RC1, and not at the be
 - Added the results of alpha 3 on Linux, Windows and macOS, and the two defects that it found (Phasing).
 - Partly answered open question 5, and added open question 11 about a provider that becomes available after it registers.
 - Updated the summary, the steps that need a person and section 7 for embedded mode.
+
+**Revision 27:**
+
+- Added automatic detection of the backend, the `software` backend, which is NOT SECURE, and the move of its values to hardware (section 3). Rule 2, the threat model and Platform support name the `software` backend as not supported.
+- Made embedded mode the default, and added the web UI, logins for people, the audit log and the reset of embedded mode (sections 4 and 7).
+- Added B7 and O3 to the pull request list, and the results of alpha 4 and the two defects that it found (Phasing).
+- Added open question 12 about MFA for people in embedded mode.
 
 **Revision 27:**
 
