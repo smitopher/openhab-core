@@ -675,13 +675,13 @@ The feature freeze starts at the first release candidate, RC1, and not at the be
 
 **Revision 27:**
 
+- Added the criteria for the beta: all five phases built, with defects, hardware coverage and merges left to the beta, and the feature freeze at RC1 (Phasing).
+
+**Revision 28:**
+
 - Added automatic detection of the backend, the `software` backend, which is NOT SECURE, and the move of its values to hardware (section 3). Rule 2, the threat model and Platform support name the `software` backend as not supported.
 - Made embedded mode the default, and added the web UI, logins for people, the audit log and the reset of embedded mode (sections 4 and 7).
 - Added B7 and O3 to the pull request list, and the results of alpha 4 and the two defects that it found (Phasing).
 - Added open question 12 about MFA for people in embedded mode.
-
-**Revision 27:**
-
-- Added the criteria for the beta: all five phases built, with defects, hardware coverage and merges left to the beta, and the feature freeze at RC1 (Phasing).
 
 Claude Opus 5.5 the bot
