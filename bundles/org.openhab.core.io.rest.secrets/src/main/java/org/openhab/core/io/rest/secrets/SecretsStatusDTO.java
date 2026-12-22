@@ -25,10 +25,15 @@ import org.eclipse.jdt.annotation.Nullable;
  * @param encryptionProviders the ids of the providers that encrypt values
  * @param platformBackend the id of the backend that seals the credentials of secrets add-ons, or <code>null</code> if
  *            no backend is available
+ * @param encryptionKeys the state of the keys of the encryption providers
+ * @param privateConnection <code>true</code> if this request came over HTTPS or from this host, so that the server
+ *            accepts actions on a key
+ * @param httpsPort the port of the server for HTTPS, or <code>null</code> if it has none
  *
  * @author Christopher Smith - Initial contribution
  */
 @NonNullByDefault
 public record SecretsStatusDTO(List<String> secretProviders, @Nullable String defaultSecretProvider,
-        List<String> encryptionProviders, @Nullable String platformBackend) {
+        List<String> encryptionProviders, @Nullable String platformBackend, List<EncryptionKeyDTO> encryptionKeys,
+        boolean privateConnection, @Nullable Integer httpsPort) {
 }
