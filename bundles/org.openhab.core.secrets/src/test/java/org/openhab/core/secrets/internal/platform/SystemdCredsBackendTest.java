@@ -20,6 +20,7 @@ import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.Base64;
 import java.util.HexFormat;
+import java.util.List;
 import java.util.Optional;
 
 import org.eclipse.jdt.annotation.NonNullByDefault;
@@ -177,5 +178,53 @@ public class SystemdCredsBackendTest {
         assertNotNull(new SystemdCredsBackend("", encryptedDirectory).getUnavailableReason());
         Path file = Files.writeString(tempDir.resolve("file"), "x");
         assertNotNull(new SystemdCredsBackend(file.toString(), encryptedDirectory).getUnavailableReason());
+    }
+
+    @Test
+    public void isEmptyButAvailableWhileRootCanSetItUp() throws Exception {
+        for (SystemdCredsBackend unused : List.of(new SystemdCredsBackend(null, encryptedDirectory, true),
+                new SystemdCredsBackend("", encryptedDirectory, true))) {
+            assertNull(unused.getUnavailableReason());
+            assertTrue(unused.load(NAME).isEmpty());
+        }
+
+        // root sealed the key, but did not change or restart the service
+        Files.writeString(encryptedDirectory.resolve(NAME), encryptedCredential(BY_TPM2_HMAC));
+        backend = new SystemdCredsBackend(null, encryptedDirectory, true);
+        assertTrue(loadFailure(NAME).contains("LoadCredentialEncrypted="));
+    }
+
+    private Path root(String controlGroup, String... files) throws IOException {
+        Path root = Files.createTempDirectory(tempDir, "root");
+        Files.createDirectories(root.resolve("proc/self"));
+        Files.writeString(root.resolve("proc/self/cgroup"), controlGroup);
+        for (String file : files) {
+            Files.createDirectories(root.resolve(file).getParent());
+            Files.writeString(root.resolve(file), "");
+        }
+        return root;
+    }
+
+    @Test
+    public void rootCanSetItUpOnlyForASystemServiceWithATpm() throws IOException {
+        String service = "0::/system.slice/openhab.service\n";
+        String tpm = "sys/class/tpmrm/tpmrm0";
+        String program = "usr/bin/systemd-creds";
+        assertTrue(SystemdCredsBackend.canBeSetUp(root(service, tpm, program)));
+        assertTrue(SystemdCredsBackend.canBeSetUp(root(service, "dev/tpmrm0", program, "run/systemd/container")));
+        assertTrue(SystemdCredsBackend
+                .canBeSetUp(root("12:cpu:/\n1:name=systemd:/system.slice/openhab.service\n", tpm, program)));
+
+        assertFalse(SystemdCredsBackend.canBeSetUp(root(service, program)));
+        assertFalse(SystemdCredsBackend.canBeSetUp(root(service, tpm)));
+        // the TPM of the container host
+        assertFalse(SystemdCredsBackend.canBeSetUp(root(service, tpm, program, "run/systemd/container")));
+        // a container without systemd, a terminal and a service of a user
+        assertFalse(SystemdCredsBackend.canBeSetUp(root("0::/\n", tpm, program)));
+        assertFalse(
+                SystemdCredsBackend.canBeSetUp(root("0::/user.slice/user-1000.slice/session-3.scope\n", tpm, program)));
+        assertFalse(SystemdCredsBackend.canBeSetUp(
+                root("0::/user.slice/user-1000.slice/user@1000.service/app.slice/openhab.service\n", tpm, program)));
+        assertFalse(SystemdCredsBackend.canBeSetUp(tempDir));
     }
 }
