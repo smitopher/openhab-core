@@ -22,10 +22,12 @@ import org.eclipse.jdt.annotation.Nullable;
  * @param recoveryKeyShown <code>true</code> if a person already saw the recovery key
  * @param writable <code>true</code> if openHAB can create and replace the key by itself
  * @param problem why a key that exists cannot be opened, or <code>null</code>
+ * @param setupCommand the shell commands with which an administrator of the host creates the missing key, or
+ *            <code>null</code> if this is not necessary or not known
  *
  * @author Christopher Smith - Initial contribution
  */
 @NonNullByDefault
 public record EncryptionKeyState(@Nullable String keyId, boolean recoveryKeyShown, boolean writable,
-        @Nullable String problem) {
+        @Nullable String problem, @Nullable String setupCommand) {
 }

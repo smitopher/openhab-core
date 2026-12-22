@@ -97,7 +97,7 @@ public class SecretsResourceTest {
 
         assertEquals(
                 new SecretsStatusDTO(List.of("openbao"), "openbao", List.of("local", "openbao"), "software",
-                        List.of(new EncryptionKeyDTO("local", "b5cf0504", true, true, null)), true, 8443),
+                        List.of(new EncryptionKeyDTO("local", "b5cf0504", true, true, null, null)), true, 8443),
                 resource.getStatus(httpRequest).getEntity());
     }
 
@@ -164,7 +164,7 @@ public class SecretsResourceTest {
 
     private void addKeyManager() {
         lenient().when(keyManager.getProviderId()).thenReturn("local");
-        lenient().when(keyManager.getKeyState()).thenReturn(new EncryptionKeyState("b5cf0504", true, true, null));
+        lenient().when(keyManager.getKeyState()).thenReturn(new EncryptionKeyState("b5cf0504", true, true, null, null));
         resource.addEncryptionKeyManager(keyManager);
     }
 
