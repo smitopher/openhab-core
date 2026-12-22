@@ -139,6 +139,7 @@ public class SecretsResource implements RESTResource {
                 .ok(new SecretsStatusDTO(secretService.getSecretProviderIds().stream().sorted().toList(),
                         secretService.getDefaultSecretProviderId().orElse(null),
                         secretService.getEncryptionProviderIds().stream().sorted().toList(),
+                        secretService.getDefaultEncryptionProviderId().orElse(null),
                         storage == null ? null : storage.getBackendId(),
                         keyManagers.stream().map(SecretsResource::toDTO)
                                 .sorted(Comparator.comparing(EncryptionKeyDTO::provider)).toList(),
@@ -180,6 +181,25 @@ public class SecretsResource implements RESTResource {
         } finally {
             Arrays.fill(plaintext, '\0');
         }
+    }
+
+    // needs neither the password nor a private connection, because it returns no secret and replaces nothing
+    @POST
+    @Path("{provider}/key/create")
+    @Produces(MediaType.APPLICATION_JSON)
+    @Operation(operationId = "createEncryptionKey", summary = "Create the key of an encryption provider on a host that has none.", responses = {
+            @ApiResponse(responseCode = "200", description = "OK", content = @Content(schema = @Schema(implementation = EncryptionKeyDTO.class))),
+            @ApiResponse(responseCode = "404", description = "No key management for this provider."),
+            @ApiResponse(responseCode = "409", description = "There is a key already, or openHAB cannot write the key."),
+            @ApiResponse(responseCode = "503", description = "The key cannot be stored at the moment.") })
+    public Response createKey(@Context SecurityContext securityContext,
+            @PathParam("provider") @Parameter(description = "id of the encryption provider") String providerId) {
+        return runKeyAction(providerId, keyManager -> {
+            keyManager.createKey();
+            logger.info("The user '{}' created the key of the encryption provider '{}'", userName(securityContext),
+                    providerId);
+            return Response.ok(toDTO(keyManager)).cacheControl(RESTConstants.CACHE_CONTROL).build();
+        });
     }
 
     @POST
@@ -275,11 +295,8 @@ public class SecretsResource implements RESTResource {
             return JSONResponse.createErrorResponse(Status.FORBIDDEN,
                     "This action needs HTTPS or a browser on the openHAB host");
         }
-        EncryptionKeyManager keyManager = keyManagers.stream()
-                .filter(manager -> providerId.equals(manager.getProviderId())).findFirst().orElse(null);
-        if (keyManager == null) {
-            return JSONResponse.createErrorResponse(Status.NOT_FOUND,
-                    "No key management for the encryption provider '" + providerId + "'");
+        if (findKeyManager(providerId) == null) {
+            return noKeyManagement(providerId);
         }
         switch (userConfirmation.confirm(securityContext.getUserPrincipal(),
                 request == null ? null : request.password())) {
@@ -291,6 +308,24 @@ public class SecretsResource implements RESTResource {
                         "Too many wrong passwords. Wait a few seconds and try again");
             default:
                 break;
+        }
+        return runKeyAction(providerId, action);
+    }
+
+    private @Nullable EncryptionKeyManager findKeyManager(String providerId) {
+        return keyManagers.stream().filter(manager -> providerId.equals(manager.getProviderId())).findFirst()
+                .orElse(null);
+    }
+
+    private static Response noKeyManagement(String providerId) {
+        return JSONResponse.createErrorResponse(Status.NOT_FOUND,
+                "No key management for the encryption provider '" + providerId + "'");
+    }
+
+    private Response runKeyAction(String providerId, KeyAction action) {
+        EncryptionKeyManager keyManager = findKeyManager(providerId);
+        if (keyManager == null) {
+            return noKeyManagement(providerId);
         }
         try {
             return action.run(keyManager);
@@ -312,6 +347,6 @@ public class SecretsResource implements RESTResource {
     private static EncryptionKeyDTO toDTO(EncryptionKeyManager keyManager) {
         EncryptionKeyState state = keyManager.getKeyState();
         return new EncryptionKeyDTO(keyManager.getProviderId(), state.keyId(), state.recoveryKeyShown(),
-                state.writable(), state.problem(), state.setupCommand(), state.exposed());
+                state.writable(), state.problem(), state.setupCommand(), state.exposed(), state.starting());
     }
 }

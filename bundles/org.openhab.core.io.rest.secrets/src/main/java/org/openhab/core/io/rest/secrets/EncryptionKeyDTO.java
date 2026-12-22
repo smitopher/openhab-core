@@ -21,16 +21,17 @@ import org.eclipse.jdt.annotation.Nullable;
  * @param provider the id of the encryption provider
  * @param keyId the id of the key, or <code>null</code> if the host has no key or cannot open it
  * @param recoveryKeyShown <code>true</code> if a person already saw the recovery key
- * @param writable <code>true</code> if openHAB can create and replace the key by itself
+ * @param writable <code>true</code> if a user can create, restore and reset the key through the REST API
  * @param problem why the key cannot be opened, or <code>null</code>
  * @param setupCommand the shell commands with which an administrator of the host creates the missing key, or
  *            <code>null</code>
  * @param exposed <code>true</code> if an older copy of the user data still opens the key, because the
  *            <code>software</code> backend protected it in the past
+ * @param starting <code>true</code> if the provider still prepares the key, so that the state changes soon
  *
  * @author Christopher Smith - Initial contribution
  */
 @NonNullByDefault
 public record EncryptionKeyDTO(String provider, @Nullable String keyId, boolean recoveryKeyShown, boolean writable,
-        @Nullable String problem, @Nullable String setupCommand, boolean exposed) {
+        @Nullable String problem, @Nullable String setupCommand, boolean exposed, boolean starting) {
 }

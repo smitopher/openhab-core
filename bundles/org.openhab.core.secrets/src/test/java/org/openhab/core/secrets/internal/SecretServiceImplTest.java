@@ -402,6 +402,29 @@ public class SecretServiceImplTest {
     }
 
     @Test
+    public void defaultEncryptionProviderIsTheConfiguredOrTheOnlyOne() {
+        assertEquals(Optional.empty(), secretService.getDefaultEncryptionProviderId());
+        add(new ReversingEncryptionProvider("local"));
+        assertEquals(Optional.of("local"), secretService.getDefaultEncryptionProviderId());
+        add(new ReversingEncryptionProvider("openbao"));
+        assertEquals(Optional.empty(), secretService.getDefaultEncryptionProviderId());
+
+        notifications.clear();
+        secretService.modified(Map.of(SecretServiceImpl.CONFIG_DEFAULT_ENCRYPTION_PROVIDER, " openbao "));
+
+        assertEquals(Optional.of("openbao"), secretService.getDefaultEncryptionProviderId());
+        assertEquals(Optional.empty(), secretService.getDefaultSecretProviderId());
+        // no reference depends on this setting, so nothing resolves again
+        assertEquals(List.of(), notifications);
+
+        Collection<ParameterOption> options = secretService.getParameterOptions(
+                URI.create(SecretServiceImpl.CONFIG_URI), SecretServiceImpl.CONFIG_DEFAULT_ENCRYPTION_PROVIDER, null,
+                null);
+        assertNotNull(options);
+        assertEquals(List.of("local", "openbao"), options.stream().map(ParameterOption::getValue).toList());
+    }
+
+    @Test
     public void resolversDelegateToService() {
         add(new MapSecretProvider("store", Map.of("pw", "s3cr3t")));
         ReversingEncryptionProvider encryptionProvider = new ReversingEncryptionProvider("vault");

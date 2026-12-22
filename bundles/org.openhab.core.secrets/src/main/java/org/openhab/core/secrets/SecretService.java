@@ -50,6 +50,17 @@ public interface SecretService {
     Optional<String> getDefaultSecretProviderId();
 
     /**
+     * Returns the provider that a user interface offers first when a user encrypts a value. This is the configured
+     * default provider. Without a configured default, it is the only registered provider. Existing references are not
+     * affected, because each of them names its provider.
+     *
+     * @return the id of the default provider, or an empty {@link Optional} if no default is configured and the number
+     *         of registered providers is not one. A configured default is returned even when that provider is not
+     *         registered.
+     */
+    Optional<String> getDefaultEncryptionProviderId();
+
+    /**
      * Encrypts a value with an encryption provider.
      *
      * @param providerId the id of the encryption provider
