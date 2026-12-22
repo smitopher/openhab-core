@@ -86,6 +86,7 @@ public class PlatformSecureStorageManager {
     private final Path sealedDirectory;
     private final Pkcs11Backend.TokenOpener tokenOpener;
     private final BooleanSupplier tpmCanSealPin;
+    private final BooleanSupplier systemdCredsCanBeSetUp;
     private final CngProvider.Opener cngOpener;
     private final SecureEnclaveProvider.Opener secureEnclaveOpener;
 
@@ -96,19 +97,21 @@ public class PlatformSecureStorageManager {
     @Activate
     public PlatformSecureStorageManager(BundleContext bundleContext, Map<String, Object> config) {
         this(bundleContext, config, System::getenv, Path.of(OpenHAB.getUserDataFolder(), "secrets", "platform"),
-                Pkcs11Token::open, () -> Pkcs11Pin.tpmCanSealPin(Path.of("/")), CngBackend::openPlatformProvider,
+                Pkcs11Token::open, () -> Pkcs11Pin.tpmCanSealPin(Path.of("/")),
+                () -> SystemdCredsBackend.canBeSetUp(Path.of("/")), CngBackend::openPlatformProvider,
                 SecureEnclaveBackend::openPlatformProvider);
     }
 
     PlatformSecureStorageManager(BundleContext bundleContext, Map<String, Object> config,
             Function<String, @Nullable String> environment, Path sealedDirectory, Pkcs11Backend.TokenOpener tokenOpener,
-            BooleanSupplier tpmCanSealPin, CngProvider.Opener cngOpener,
+            BooleanSupplier tpmCanSealPin, BooleanSupplier systemdCredsCanBeSetUp, CngProvider.Opener cngOpener,
             SecureEnclaveProvider.Opener secureEnclaveOpener) {
         this.bundleContext = bundleContext;
         this.environment = environment;
         this.sealedDirectory = sealedDirectory;
         this.tokenOpener = tokenOpener;
         this.tpmCanSealPin = tpmCanSealPin;
+        this.systemdCredsCanBeSetUp = systemdCredsCanBeSetUp;
         this.cngOpener = cngOpener;
         this.secureEnclaveOpener = secureEnclaveOpener;
         apply(config);
@@ -263,7 +266,7 @@ public class PlatformSecureStorageManager {
      */
     private @Nullable String probe(String backendId, Map<String, Object> config) {
         if (SystemdCredsBackend.ID.equals(backendId)) {
-            return createSystemdCredsBackend(config).getUnavailableReason();
+            return createSystemdCredsBackend(config, systemdCredsCanBeSetUp.getAsBoolean()).getUnavailableReason();
         }
         try {
             if (CngBackend.ID.equals(backendId)) {
@@ -284,12 +287,12 @@ public class PlatformSecureStorageManager {
 
     private @Nullable PlatformBackend createBackend(String backendId, Map<String, Object> config) {
         if (SystemdCredsBackend.ID.equals(backendId)) {
-            return createSystemdCredsBackend(config);
+            return createSystemdCredsBackend(config, systemdCredsCanBeSetUp.getAsBoolean());
         }
         if (Pkcs11Backend.ID.equals(backendId)) {
             String pinFile = stringValue(config.get(CONFIG_PKCS11_PIN_FILE));
             String pinCredential = stringValue(config.get(CONFIG_PKCS11_PIN_CREDENTIAL));
-            SystemdCredsBackend credentials = createSystemdCredsBackend(config);
+            SystemdCredsBackend credentials = createSystemdCredsBackend(config, false);
             return new Pkcs11Backend(stringValue(config.get(CONFIG_PKCS11_LIBRARY)),
                     stringValue(config.get(CONFIG_PKCS11_SLOT_LIST_INDEX)),
                     stringValue(config.get(CONFIG_PKCS11_KEY_ALIAS)),
@@ -310,11 +313,12 @@ public class PlatformSecureStorageManager {
         return null;
     }
 
-    private SystemdCredsBackend createSystemdCredsBackend(Map<String, Object> config) {
+    private SystemdCredsBackend createSystemdCredsBackend(Map<String, Object> config, boolean canBeSetUp) {
         String encryptedDirectory = stringValue(config.get(CONFIG_ENCRYPTED_DIRECTORY));
         return new SystemdCredsBackend(environment.apply(SystemdCredsBackend.CREDENTIALS_DIRECTORY_VARIABLE),
                 encryptedDirectory != null ? Path.of(encryptedDirectory)
-                        : SystemdCredsBackend.DEFAULT_ENCRYPTED_DIRECTORY);
+                        : SystemdCredsBackend.DEFAULT_ENCRYPTED_DIRECTORY,
+                canBeSetUp);
     }
 
     private void unregister() {

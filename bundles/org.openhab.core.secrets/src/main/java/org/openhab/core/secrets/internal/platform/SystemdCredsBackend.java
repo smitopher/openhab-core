@@ -12,6 +12,8 @@
  */
 package org.openhab.core.secrets.internal.platform;
 
+import java.io.IOException;
+import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.LinkOption;
 import java.nio.file.NoSuchFileException;
@@ -20,6 +22,7 @@ import java.util.Base64;
 import java.util.HexFormat;
 import java.util.Optional;
 import java.util.Set;
+import java.util.regex.Pattern;
 
 import org.eclipse.jdt.annotation.NonNullByDefault;
 import org.eclipse.jdt.annotation.Nullable;
@@ -37,6 +40,10 @@ import org.openhab.core.secrets.PlatformKeyException;
  * service names the path: <code>LoadCredentialEncrypted=&lt;name&gt;:/etc/credstore.openhab/&lt;name&gt;</code>.
  * <p>
  * The check catches configuration mistakes. It cannot prove that the service loaded this encrypted copy.
+ * <p>
+ * systemd sets <code>$CREDENTIALS_DIRECTORY</code> only for a service with a credential. Before the first one, the
+ * backend is available without any value if root can set it up on this host, see {@link #canBeSetUp(Path)}. Otherwise a
+ * new installation would look like a host without a TPM.
  *
  * @author Christopher Smith - Initial contribution
  */
@@ -55,6 +62,8 @@ class SystemdCredsBackend implements PlatformBackend {
     private static final int SEAL_TYPE_SIZE = 16;
     // The fixed part of struct encrypted_credential_header: the seal type and four 32-bit sizes
     private static final int MIN_HEADER_SIZE = SEAL_TYPE_SIZE + 4 * Integer.BYTES;
+    private static final Pattern SYSTEM_SERVICE = Pattern.compile("^(?!.*/user\\.slice/).*\\.service$",
+            Pattern.MULTILINE);
 
     /**
      * The seal types that use the TPM alone, from the CRED_AES256_GCM_BY_TPM2_* ids in systemd's creds-util.h. The
@@ -69,6 +78,7 @@ class SystemdCredsBackend implements PlatformBackend {
 
     private final @Nullable String credentialsDirectory;
     private final Path encryptedDirectory;
+    private final boolean canBeSetUp;
 
     /**
      * @param credentialsDirectory the value of <code>$CREDENTIALS_DIRECTORY</code>, or <code>null</code> if it is not
@@ -76,8 +86,39 @@ class SystemdCredsBackend implements PlatformBackend {
      * @param encryptedDirectory the directory with the encrypted copies of the credentials
      */
     SystemdCredsBackend(@Nullable String credentialsDirectory, Path encryptedDirectory) {
+        this(credentialsDirectory, encryptedDirectory, false);
+    }
+
+    /**
+     * @param canBeSetUp whether the backend is available while the service has no credential
+     */
+    SystemdCredsBackend(@Nullable String credentialsDirectory, Path encryptedDirectory, boolean canBeSetUp) {
         this.credentialsDirectory = credentialsDirectory;
         this.encryptedDirectory = encryptedDirectory;
+        this.canBeSetUp = canBeSetUp;
+    }
+
+    /**
+     * Checks whether root can seal a credential with a TPM 2.0 for this openHAB: the host has the TPM and
+     * <code>systemd-creds</code>, and openHAB runs as a service of the system, not of a user.
+     * <p>
+     * A container can see the TPM of its host in sysfs, but it can use the TPM only with the device node. On a host,
+     * service hardening can hide the device node from openHAB, and root can still use it.
+     *
+     * @param root the file system root, which tests replace
+     */
+    static boolean canBeSetUp(Path root) {
+        boolean tpm = Files.exists(root.resolve("dev/tpmrm0")) || Files.exists(root.resolve("sys/class/tpmrm/tpmrm0"))
+                && !Files.exists(root.resolve("run/systemd/container"));
+        if (!tpm || !Files.exists(root.resolve("usr/bin/systemd-creds"))) {
+            return false;
+        }
+        try {
+            return SYSTEM_SERVICE.matcher(Files.readString(root.resolve("proc/self/cgroup"), StandardCharsets.UTF_8))
+                    .find();
+        } catch (IOException e) {
+            return false;
+        }
     }
 
     @Override
@@ -94,8 +135,9 @@ class SystemdCredsBackend implements PlatformBackend {
     public @Nullable String getUnavailableReason() {
         String directory = credentialsDirectory;
         if (directory == null || directory.isBlank()) {
-            return CREDENTIALS_DIRECTORY_VARIABLE
-                    + " is not set. Start openHAB as a systemd service that loads its credentials with LoadCredentialEncrypted=.";
+            return canBeSetUp ? null
+                    : CREDENTIALS_DIRECTORY_VARIABLE
+                            + " is not set. Start openHAB as a systemd service that loads its credentials with LoadCredentialEncrypted=.";
         }
         if (!Files.isDirectory(Path.of(directory))) {
             return CREDENTIALS_DIRECTORY_VARIABLE + " is not a directory: " + directory;
@@ -107,12 +149,13 @@ class SystemdCredsBackend implements PlatformBackend {
     public Optional<byte[]> load(String name) throws PlatformKeyException {
         PlatformFiles.checkName(name);
         String directory = credentialsDirectory;
-        if (directory == null) {
+        boolean noDirectory = directory == null || directory.isBlank();
+        if (noDirectory && !canBeSetUp) {
             throw new PlatformKeyException(CREDENTIALS_DIRECTORY_VARIABLE + " is not set");
         }
-        Path plaintextPath = Path.of(directory).resolve(name);
+        Path plaintextPath = directory == null || noDirectory ? null : Path.of(directory).resolve(name);
         Path encryptedPath = encryptedDirectory.resolve(name);
-        if (!Files.exists(plaintextPath, LinkOption.NOFOLLOW_LINKS)) {
+        if (plaintextPath == null || !Files.exists(plaintextPath, LinkOption.NOFOLLOW_LINKS)) {
             if (Files.exists(encryptedPath, LinkOption.NOFOLLOW_LINKS)) {
                 throw new PlatformKeyException("The openHAB service did not load the credential '" + name
                         + "'. Add LoadCredentialEncrypted=" + name + ":" + encryptedPath + " to the service.");

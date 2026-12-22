@@ -62,6 +62,7 @@ public class PlatformSecureStorageManagerTest {
     private final SoftwareTokenKey token = new SoftwareTokenKey("secp256r1");
     private final List<String> pins = new ArrayList<>();
     private boolean tpmCanSealPin;
+    private boolean systemdCredsCanBeSetUp;
     private final FakeCngProvider cngProvider = new FakeCngProvider();
     private final FakeSecureEnclaveProvider secureEnclaveProvider = new FakeSecureEnclaveProvider();
 
@@ -79,7 +80,7 @@ public class PlatformSecureStorageManagerTest {
                 tempDir.resolve("platform"), (library, slotListIndex, keyAlias, pin) -> {
                     pins.add(new String(pin));
                     return token;
-                }, () -> tpmCanSealPin, cngProvider::open, secureEnclaveProvider::open);
+                }, () -> tpmCanSealPin, () -> systemdCredsCanBeSetUp, cngProvider::open, secureEnclaveProvider::open);
     }
 
     private Map<String, Object> pkcs11Config() throws IOException {
@@ -130,6 +131,19 @@ public class PlatformSecureStorageManagerTest {
 
         verify(bundleContext, never()).registerService(eq(PlatformSecureStorage.class),
                 any(PlatformSecureStorage.class), any());
+    }
+
+    @Test
+    public void detectsATpmForWhichTheServiceHasNoCredentialYet() throws Exception {
+        credentialsDirectory = null;
+        systemdCredsCanBeSetUp = true;
+
+        createManager(Map.of());
+
+        PlatformSecureStorage storage = registeredStorage();
+        assertEquals(SystemdCredsBackend.ID, storage.getBackendId());
+        assertFalse(storage.isWritable());
+        assertTrue(storage.load("org.openhab.secrets.openbao").isEmpty());
     }
 
     private Path detectedFile() {
@@ -461,7 +475,7 @@ public class PlatformSecureStorageManagerTest {
     public void registersNothingForSecureEnclaveOffMacOs() {
         new PlatformSecureStorageManager(bundleContext,
                 Map.of(PlatformSecureStorageManager.CONFIG_BACKEND, SecureEnclaveBackend.ID), variable -> null,
-                tempDir.resolve("platform"), (library, slotListIndex, keyAlias, pin) -> token, () -> false,
+                tempDir.resolve("platform"), (library, slotListIndex, keyAlias, pin) -> token, () -> false, () -> false,
                 CngBackend::openPlatformProvider, SecureEnclaveBackend::openPlatformProvider);
 
         verify(bundleContext, never()).registerService(eq(PlatformSecureStorage.class),
@@ -473,7 +487,7 @@ public class PlatformSecureStorageManagerTest {
     public void registersNothingForCngOffWindows() {
         new PlatformSecureStorageManager(bundleContext,
                 Map.of(PlatformSecureStorageManager.CONFIG_BACKEND, CngBackend.ID), variable -> null,
-                tempDir.resolve("platform"), (library, slotListIndex, keyAlias, pin) -> token, () -> false,
+                tempDir.resolve("platform"), (library, slotListIndex, keyAlias, pin) -> token, () -> false, () -> false,
                 CngBackend::openPlatformProvider, SecureEnclaveBackend::openPlatformProvider);
 
         verify(bundleContext, never()).registerService(eq(PlatformSecureStorage.class),
