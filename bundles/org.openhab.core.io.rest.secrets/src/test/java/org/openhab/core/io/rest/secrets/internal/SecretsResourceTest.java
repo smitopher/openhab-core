@@ -90,23 +90,24 @@ public class SecretsResourceTest {
         when(secretService.getSecretProviderIds()).thenReturn(Set.of("openbao"));
         when(secretService.getDefaultSecretProviderId()).thenReturn(Optional.of("openbao"));
         when(secretService.getEncryptionProviderIds()).thenReturn(Set.of("openbao", "local"));
+        when(secretService.getDefaultEncryptionProviderId()).thenReturn(Optional.of("local"));
         when(storage.getBackendId()).thenReturn("software");
         resource.platformSecureStorage = storage;
         when(httpRequest.isSecure()).thenReturn(true);
         addKeyManager();
 
-        assertEquals(
-                new SecretsStatusDTO(List.of("openbao"), "openbao", List.of("local", "openbao"), "software",
-                        List.of(new EncryptionKeyDTO("local", "b5cf0504", true, true, null, null, true)), true, 8443),
-                resource.getStatus(httpRequest).getEntity());
+        assertEquals(new SecretsStatusDTO(List.of("openbao"), "openbao", List.of("local", "openbao"), "local",
+                "software", List.of(new EncryptionKeyDTO("local", "b5cf0504", true, true, null, null, true, false)),
+                true, 8443), resource.getStatus(httpRequest).getEntity());
     }
 
     @Test
     public void statusWorksWithoutAddOnsAndBackend() {
         when(httpRequest.getRemoteAddr()).thenReturn("192.0.2.7");
         when(secretService.getDefaultSecretProviderId()).thenReturn(Optional.empty());
+        when(secretService.getDefaultEncryptionProviderId()).thenReturn(Optional.empty());
 
-        assertEquals(new SecretsStatusDTO(List.of(), null, List.of(), null, List.of(), false, 8443),
+        assertEquals(new SecretsStatusDTO(List.of(), null, List.of(), null, null, List.of(), false, 8443),
                 resource.getStatus(httpRequest).getEntity());
     }
 
@@ -165,7 +166,7 @@ public class SecretsResourceTest {
     private void addKeyManager() {
         lenient().when(keyManager.getProviderId()).thenReturn("local");
         lenient().when(keyManager.getKeyState())
-                .thenReturn(new EncryptionKeyState("b5cf0504", true, true, null, null, true));
+                .thenReturn(new EncryptionKeyState("b5cf0504", true, true, null, null, true, false));
         resource.addEncryptionKeyManager(keyManager);
     }
 
@@ -296,6 +297,29 @@ public class SecretsResourceTest {
         resource.removeEncryptionKeyManager(keyManager);
         assertEquals(404, resource
                 .resetKey(httpRequest, securityContext, "local", request("admin-password", null, null)).getStatus());
+    }
+
+    @Test
+    public void createsAKeyOverAnyConnectionWithoutThePassword() throws Exception {
+        logIn();
+        lenient().when(httpRequest.getRemoteAddr()).thenReturn("192.0.2.7");
+
+        Response response = resource.createKey(securityContext, "local");
+
+        assertEquals(200, response.getStatus());
+        assertEquals(new EncryptionKeyDTO("local", "b5cf0504", true, true, null, null, true, false),
+                response.getEntity());
+        verify(keyManager).createKey();
+        verify(userRegistry, never()).authenticate(any());
+    }
+
+    @ParameterizedTest
+    @CsvSource({ "OTHER_KEY_EXISTS,409", "READ_ONLY,409", "UNAVAILABLE,503" })
+    public void reportsWhyItCreatedNoKey(EncryptionKeyException.Reason reason, int status) throws Exception {
+        logIn();
+        doThrow(new EncryptionKeyException(reason, "why")).when(keyManager).createKey();
+        assertEquals(status, resource.createKey(securityContext, "local").getStatus());
+        assertEquals(404, resource.createKey(securityContext, "openbao").getStatus());
     }
 
     @Test

@@ -68,6 +68,7 @@ public class SecretServiceImpl implements SecretService, ConfigOptionProvider {
     static final String CONFIGURATION_PID = "org.openhab.secrets";
     static final String CONFIG_URI = "system:secrets";
     static final String CONFIG_DEFAULT_PROVIDER = "defaultProvider";
+    static final String CONFIG_DEFAULT_ENCRYPTION_PROVIDER = "defaultEncryptionProvider";
 
     static final String SECRET_NAMESPACE = "SECRET";
     static final String ENCRYPTED_NAMESPACE = "ENCRYPTED";
@@ -82,6 +83,7 @@ public class SecretServiceImpl implements SecretService, ConfigOptionProvider {
     private final Set<Runnable> encryptedListeners = new CopyOnWriteArraySet<>();
 
     private volatile @Nullable String configuredDefaultProvider;
+    private volatile @Nullable String configuredDefaultEncryptionProvider;
 
     @Activate
     protected void activate(@Nullable Map<String, Object> config) {
@@ -90,16 +92,21 @@ public class SecretServiceImpl implements SecretService, ConfigOptionProvider {
 
     @Modified
     protected void modified(@Nullable Map<String, Object> config) {
-        String configured = null;
-        if (config != null && config.get(CONFIG_DEFAULT_PROVIDER) instanceof Object value) {
-            String trimmed = value.toString().trim();
-            configured = trimmed.isEmpty() ? null : trimmed;
-        }
+        configuredDefaultEncryptionProvider = setting(config, CONFIG_DEFAULT_ENCRYPTION_PROVIDER);
+        String configured = setting(config, CONFIG_DEFAULT_PROVIDER);
         String previous = configuredDefaultProvider;
         configuredDefaultProvider = configured;
         if (!Objects.equals(configured, previous)) {
             notifyListeners(secretListeners);
         }
+    }
+
+    private static @Nullable String setting(@Nullable Map<String, Object> config, String name) {
+        if (config != null && config.get(name) instanceof Object value) {
+            String trimmed = value.toString().trim();
+            return trimmed.isEmpty() ? null : trimmed;
+        }
+        return null;
     }
 
     @Reference(cardinality = ReferenceCardinality.MULTIPLE, policy = ReferencePolicy.DYNAMIC)
@@ -176,11 +183,18 @@ public class SecretServiceImpl implements SecretService, ConfigOptionProvider {
 
     @Override
     public Optional<String> getDefaultSecretProviderId() {
-        String configured = configuredDefaultProvider;
+        return defaultId(configuredDefaultProvider, secretProviders.getActive().keySet());
+    }
+
+    @Override
+    public Optional<String> getDefaultEncryptionProviderId() {
+        return defaultId(configuredDefaultEncryptionProvider, encryptionProviders.getActive().keySet());
+    }
+
+    private static Optional<String> defaultId(@Nullable String configured, Set<String> ids) {
         if (configured != null) {
             return Optional.of(configured);
         }
-        Set<String> ids = secretProviders.getActive().keySet();
         return ids.size() == 1 ? Optional.of(ids.iterator().next()) : Optional.empty();
     }
 
@@ -299,10 +313,17 @@ public class SecretServiceImpl implements SecretService, ConfigOptionProvider {
     @Override
     public @Nullable Collection<ParameterOption> getParameterOptions(URI uri, String param, @Nullable String context,
             @Nullable Locale locale) {
-        if (CONFIG_URI.equals(uri.toString()) && CONFIG_DEFAULT_PROVIDER.equals(param)) {
-            return new TreeSet<>(secretProviders.getActive().keySet()).stream().map(id -> new ParameterOption(id, id))
-                    .toList();
+        if (!CONFIG_URI.equals(uri.toString())) {
+            return null;
         }
-        return null;
+        return switch (param) {
+            case CONFIG_DEFAULT_PROVIDER -> options(secretProviders.getActive().keySet());
+            case CONFIG_DEFAULT_ENCRYPTION_PROVIDER -> options(encryptionProviders.getActive().keySet());
+            default -> null;
+        };
+    }
+
+    private static Collection<ParameterOption> options(Set<String> ids) {
+        return new TreeSet<>(ids).stream().map(id -> new ParameterOption(id, id)).toList();
     }
 }

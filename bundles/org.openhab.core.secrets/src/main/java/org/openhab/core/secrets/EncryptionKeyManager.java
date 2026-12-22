@@ -41,6 +41,13 @@ public interface EncryptionKeyManager {
     EncryptionKeyState getKeyState();
 
     /**
+     * Creates the key of a host that has none.
+     *
+     * @throws EncryptionKeyException if the host has a key already, or if openHAB cannot write the key
+     */
+    void createKey() throws EncryptionKeyException;
+
+    /**
      * Returns the recovery key and records that a person saw it. A recovery key is returned only once.
      *
      * @return the recovery key, as text for a person to write down. The caller clears the array.

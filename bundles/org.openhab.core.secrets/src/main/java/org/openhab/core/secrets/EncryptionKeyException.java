@@ -36,7 +36,7 @@ public class EncryptionKeyException extends Exception {
         ALREADY_SHOWN,
         /** The text is not a valid recovery key. */
         INVALID_RECOVERY_KEY,
-        /** The host has another key, and the caller did not agree to replace it. */
+        /** The host has a key already, and the caller did not agree to replace it. */
         OTHER_KEY_EXISTS,
         /** openHAB cannot write the key, so an administrator of the host must do it. */
         READ_ONLY,
