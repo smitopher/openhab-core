@@ -84,7 +84,11 @@ final class Pkcs11Token implements TokenKey {
         try {
             provider = base.configure(providerConfig(libraryName, slotListIndex));
         } catch (ProviderException | IllegalArgumentException e) {
-            throw new PlatformKeyException("Cannot load the PKCS#11 library '" + libraryName + "'", e);
+            // the library gives no reliable reason: without access to pcscd, ykcs11 reports only CKR_DEVICE_ERROR
+            throw new PlatformKeyException("Cannot use a token with the PKCS#11 library '" + libraryName
+                    + "'. Check the path of the library, and that the token is plugged in. On Linux, the account that"
+                    + " runs openHAB also needs access to the smart card service pcscd, usually through a polkit rule."
+                    + " openHAB tries again only when it starts or when the configuration changes.", e);
         }
 
         try {
