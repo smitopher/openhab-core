@@ -312,6 +312,6 @@ public class SecretsResource implements RESTResource {
     private static EncryptionKeyDTO toDTO(EncryptionKeyManager keyManager) {
         EncryptionKeyState state = keyManager.getKeyState();
         return new EncryptionKeyDTO(keyManager.getProviderId(), state.keyId(), state.recoveryKeyShown(),
-                state.writable(), state.problem(), state.setupCommand());
+                state.writable(), state.problem(), state.setupCommand(), state.exposed());
     }
 }
