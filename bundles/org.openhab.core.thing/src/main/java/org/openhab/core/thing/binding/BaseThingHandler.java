@@ -16,10 +16,12 @@ import java.math.BigDecimal;
 import java.util.Collection;
 import java.util.Collections;
 import java.util.HashMap;
+import java.util.HashSet;
 import java.util.Map;
 import java.util.Map.Entry;
 import java.util.Objects;
 import java.util.Optional;
+import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.atomic.AtomicReference;
@@ -110,11 +112,23 @@ public abstract class BaseThingHandler implements ThingHandler {
     private volatile @Nullable ResolvedConfig resolvedConfig;
 
     /**
+     * The configuration that {@link #getConfig()} returned last. A handler can keep it and save it later, when its
+     * references cannot be resolved, so it is not dropped together with {@link #resolvedConfig}.
+     */
+    private volatile @Nullable ResolvedConfig returnedConfig;
+
+    /**
      * The raw configuration for which {@link #getConfig()} last warned about a failed <code>${ENV:}</code> reference.
      */
     private final AtomicReference<@Nullable Configuration> warnedRawConfig = new AtomicReference<>();
 
     private final Map<ChannelUID, ResolvedConfig> resolvedChannelConfigs = new ConcurrentHashMap<>();
+
+    /**
+     * The configurations that {@link #getChannelConfig(ChannelUID)} returned last, by channel. See
+     * {@link #returnedConfig}.
+     */
+    private final Map<ChannelUID, ResolvedConfig> returnedChannelConfigs = new ConcurrentHashMap<>();
 
     /**
      * The raw configurations for which {@link #getChannelConfig(ChannelUID)} last warned about a failed
@@ -421,8 +435,8 @@ public abstract class BaseThingHandler implements ThingHandler {
                 resolved = cached.resolvedIfCurrent(current);
             }
         }
-        return findReferencesToKeep(updated, current, resolved, () -> resolve(thing, current, callback, false),
-                "thing '" + thing.getUID() + "'");
+        return findReferencesToKeep(updated, current, returnedConfig, resolved,
+                () -> resolve(thing, current, callback, false), "thing '" + thing.getUID() + "'");
     }
 
     /**
@@ -448,20 +462,22 @@ public abstract class BaseThingHandler implements ThingHandler {
         }
         Channel currentChannel = channel;
         Configuration current = new Configuration(currentChannel.getConfiguration());
-        return findReferencesToKeep(updated.getConfiguration(), current, resolved,
-                () -> resolve(currentChannel, current, callback), "channel '" + channelUID + "'");
+        return findReferencesToKeep(updated.getConfiguration(), current, returnedChannelConfigs.get(channelUID),
+                resolved, () -> resolve(currentChannel, current, callback), "channel '" + channelUID + "'");
     }
 
     /**
      * @param updated the configuration that the handler saves
      * @param current a copy of the stored configuration
+     * @param returned the resolved configuration that the handler got last, or <code>null</code> if it got none
      * @param resolved the cached resolved configuration, or <code>null</code> to resolve <code>current</code>
      * @param resolver resolves <code>current</code>
      * @param target the Thing or channel, for the log
      * @return the references to keep, by key
      */
     private Map<String, Object> findReferencesToKeep(Configuration updated, Configuration current,
-            @Nullable Configuration resolved, Supplier<Configuration> resolver, String target) {
+            @Nullable ResolvedConfig returned, @Nullable Configuration resolved, Supplier<Configuration> resolver,
+            String target) {
         Map<String, Object> candidates = new HashMap<>();
         for (String key : updated.keySet()) {
             Object reference = current.get(key);
@@ -473,16 +489,22 @@ public abstract class BaseThingHandler implements ThingHandler {
         if (candidates.isEmpty()) {
             return Map.of();
         }
-        if (resolved == null) {
+        // The handler can save values that it got before the provider failed, so these need no resolution
+        Set<String> resolvedKeys = new HashSet<>();
+        if (returned != null) {
+            candidates.keySet().stream().filter(key -> VariableReferences.containsReference(returned.raw().get(key))
+                    && isSameValue(updated.get(key), returned.resolved().get(key))).forEach(resolvedKeys::add);
+        }
+        if (resolved == null && !resolvedKeys.containsAll(candidates.keySet())) {
             try {
                 resolved = resolver.get();
             } catch (IllegalArgumentException | ConfigValidationException e) {
-                // getConfig() fails or returns the references, so the handler cannot hold resolved values
-                return Map.of();
+                // the handler never got a value for the other keys, so these values are new
             }
         }
         Configuration resolvedCurrent = resolved;
-        candidates.keySet().removeIf(key -> !isSameValue(updated.get(key), resolvedCurrent.get(key)));
+        candidates.keySet().removeIf(key -> !resolvedKeys.contains(key)
+                && (resolvedCurrent == null || !isSameValue(updated.get(key), resolvedCurrent.get(key))));
         if (!candidates.isEmpty()) {
             logger.debug("Kept the variable references of keys {} in the configuration of {}", candidates.keySet(),
                     target);
@@ -599,6 +621,7 @@ public abstract class BaseThingHandler implements ThingHandler {
         Configuration raw = new Configuration(thing.getConfiguration());
         Configuration resolvedConfig = cached == null ? null : cached.resolvedIfCurrent(raw);
         if (resolvedConfig != null) {
+            returnedConfig = cached;
             return new Configuration(resolvedConfig);
         }
         // resolution can take time, so no lock is held during it
@@ -618,9 +641,11 @@ public abstract class BaseThingHandler implements ThingHandler {
             }
             return raw;
         }
+        ResolvedConfig returned = new ResolvedConfig(raw, resolvedConfig);
+        returnedConfig = returned;
         synchronized (this) {
             if (raw.equals(this.thing.getConfiguration())) {
-                this.resolvedConfig = new ResolvedConfig(raw, resolvedConfig);
+                this.resolvedConfig = returned;
             }
         }
         return new Configuration(resolvedConfig);
@@ -680,7 +705,8 @@ public abstract class BaseThingHandler implements ThingHandler {
         ResolvedConfig cached = resolvedChannelConfigs.get(channelUID);
         Configuration resolvedChannelConfig = cached == null ? null
                 : cached.resolvedIfCurrent(channel.getConfiguration());
-        if (resolvedChannelConfig != null) {
+        if (cached != null && resolvedChannelConfig != null) {
+            returnedChannelConfigs.put(channelUID, cached);
             return new Configuration(resolvedChannelConfig);
         }
         Configuration raw = new Configuration(channel.getConfiguration());
@@ -701,10 +727,12 @@ public abstract class BaseThingHandler implements ThingHandler {
             }
             return raw;
         }
+        ResolvedConfig returned = new ResolvedConfig(raw, resolvedChannelConfig);
+        returnedChannelConfigs.put(channelUID, returned);
         synchronized (this) {
             Channel current = this.thing.getChannel(channelUID);
             if (current != null && raw.equals(current.getConfiguration())) {
-                resolvedChannelConfigs.put(channelUID, new ResolvedConfig(raw, resolvedChannelConfig));
+                resolvedChannelConfigs.put(channelUID, returned);
             }
         }
         return new Configuration(resolvedChannelConfig);
