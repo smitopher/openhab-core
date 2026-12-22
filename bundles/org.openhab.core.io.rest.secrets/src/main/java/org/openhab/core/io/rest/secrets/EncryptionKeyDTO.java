@@ -25,10 +25,12 @@ import org.eclipse.jdt.annotation.Nullable;
  * @param problem why the key cannot be opened, or <code>null</code>
  * @param setupCommand the shell commands with which an administrator of the host creates the missing key, or
  *            <code>null</code>
+ * @param exposed <code>true</code> if an older copy of the user data still opens the key, because the
+ *            <code>software</code> backend protected it in the past
  *
  * @author Christopher Smith - Initial contribution
  */
 @NonNullByDefault
 public record EncryptionKeyDTO(String provider, @Nullable String keyId, boolean recoveryKeyShown, boolean writable,
-        @Nullable String problem, @Nullable String setupCommand) {
+        @Nullable String problem, @Nullable String setupCommand, boolean exposed) {
 }
