@@ -787,6 +787,42 @@ class BaseThingHandlerTest {
     }
 
     @Test
+    public void testUpdateConfigurationKeepsReferenceDuringOutage() {
+        TestThingHandler subject = handlerWith(Map.of("token", "${SECRET:token}", "host", "example.org"));
+        when(callback.resolveConfiguration(any(Thing.class), any(Configuration.class)))
+                .thenReturn(new Configuration(Map.of("token", "resolved-token", "host", "example.org")))
+                .thenThrow(unavailable("SECRET", "token"));
+
+        // the handler reads its configuration once and saves it again and again
+        Configuration configuration = subject.getConfig();
+        for (String host : List.of("a.example.org", "b.example.org")) {
+            configuration.put("host", host);
+            subject.updateConfiguration(configuration);
+            assertEquals("${SECRET:token}", subject.getThing().getConfiguration().get("token"));
+            assertEquals(host, subject.getThing().getConfiguration().get("host"));
+        }
+
+        configuration.put("token", "new-token");
+        subject.updateConfiguration(configuration);
+        assertEquals("new-token", subject.getThing().getConfiguration().get("token"));
+    }
+
+    @Test
+    public void testUpdateThingKeepsChannelReferenceDuringOutage() {
+        TestThingHandler subject = handlerWithChannel(Map.of("key", "${SECRET:key}"));
+        when(callback.resolveConfiguration(any(Channel.class), any(Configuration.class)))
+                .thenReturn(new Configuration(Map.of("key", "resolved-key"))).thenThrow(unavailable("SECRET", "key"));
+
+        Configuration configuration = subject.getChannelConfig(CHANNEL_UID);
+        for (String added : List.of("1", "2")) {
+            configuration.put("added", added);
+            subject.updateThing(withChannelConfiguration(subject, configuration));
+            assertEquals("${SECRET:key}", storedChannelValue(subject, "key"));
+            assertEquals(added, storedChannelValue(subject, "added"));
+        }
+    }
+
+    @Test
     public void testHandleConfigurationUpdateReplacesReferenceWithLiteral() {
         TestThingHandler subject = handlerWith(Map.of("token", "${SECRET:token}"));
         when(callback.resolveConfiguration(any(Thing.class), any(Configuration.class)))
