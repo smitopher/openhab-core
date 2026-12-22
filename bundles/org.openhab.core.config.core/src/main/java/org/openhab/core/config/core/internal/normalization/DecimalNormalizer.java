@@ -45,7 +45,8 @@ final class DecimalNormalizer extends AbstractNormalizer {
                 }
             };
         } catch (ArithmeticException | NumberFormatException e) {
-            logger.trace("\"{}\" is not a valid decimal number.", value, e);
+            // the value and the message of the exception can contain a secret
+            logger.trace("The value is not a valid decimal number.");
             return value;
         }
     }

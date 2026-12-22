@@ -43,7 +43,8 @@ final class IntNormalizer extends AbstractNormalizer {
                 }
             };
         } catch (ArithmeticException | NumberFormatException e) {
-            logger.trace("\"{}\" is not a valid integer number.", value, e);
+            // the value and the message of the exception can contain a secret
+            logger.trace("The value is not a valid integer number.");
             return value;
         }
     }

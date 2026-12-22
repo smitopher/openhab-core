@@ -58,7 +58,7 @@ final class BooleanNormalizer extends AbstractNormalizer {
         } else if (numeric == 0) {
             return false;
         }
-        logger.trace("\"{}\" cannot be interpreted as a boolean.", numeric);
+        logger.trace("The number cannot be interpreted as a boolean.");
         return numeric;
     }
 }
