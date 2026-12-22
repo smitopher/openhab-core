@@ -54,6 +54,25 @@ public final class SystemdCredentialSetup {
             sudo systemctl restart %2$s
             """;
 
+    /**
+     * The fourth argument is the name of the value. The terminal asks for the value, so that it is not in the history
+     * of
+     * the shell. A new value replaces the old one.
+     * <p>
+     * This is one command for root. A <code>sudo</code> in a pipe takes the terminal away from the question, which then
+     * waits forever. The service gets the credential only after the value is sealed, because a service with a missing
+     * credential does not start.
+     */
+    private static final String COMMANDS_FOR_VALUE = """
+            sudo sh -c '
+              mkdir -p /etc/credstore.openhab /etc/systemd/system/%2$s.service.d &&
+              systemd-ask-password "Enter the %4$s:" | systemd-creds encrypt --with-key=tpm2 --name=%1$s - /etc/credstore.openhab/%1$s &&
+              printf "[Service]\\nLoadCredentialEncrypted=%1$s:/etc/credstore.openhab/%1$s\\n" > /etc/systemd/system/%2$s.service.d/%3$s.conf &&
+              systemctl daemon-reload &&
+              systemctl restart %2$s
+            '
+            """;
+
     private static final Logger LOGGER = LoggerFactory.getLogger(SystemdCredentialSetup.class);
 
     private SystemdCredentialSetup() {
@@ -75,13 +94,38 @@ public final class SystemdCredentialSetup {
                 : null;
     }
 
+    /**
+     * Returns the commands that ask for a value, for example a credential of a server, seal it and give it to the
+     * service that runs this openHAB.
+     *
+     * @param storage the platform secure storage
+     * @param keyName the name under which the add-on loads the value from the storage
+     * @param dropInName the name of the drop-in file for the service, without its extension. Each value uses its own.
+     * @param valueName the name of the value in the question to the user
+     * @return the commands, or <code>null</code> if this storage does not need them
+     * @throws IllegalArgumentException if a name contains a character other than letters, digits, dots, underscores and
+     *             hyphens
+     */
+    public static @Nullable String getCommandsForValue(PlatformSecureStorage storage, String keyName, String dropInName,
+            String valueName) {
+        return !storage.isWritable() && BACKEND.equals(storage.getBackendId())
+                ? format(COMMANDS_FOR_VALUE, keyName, dropInName, valueName, readControlGroup())
+                : null;
+    }
+
     static String getCommands(String keyName, String dropInName, String controlGroup) {
-        if (!NAME.matcher(keyName).matches() || !NAME.matcher(dropInName).matches()) {
-            throw new IllegalArgumentException("The name of the key or of the drop-in file is not valid");
+        return format(COMMANDS, keyName, dropInName, "key", controlGroup);
+    }
+
+    private static String format(String commands, String keyName, String dropInName, String valueName,
+            String controlGroup) {
+        if (!NAME.matcher(keyName).matches() || !NAME.matcher(dropInName).matches()
+                || !NAME.matcher(valueName).matches()) {
+            throw new IllegalArgumentException("The name of the key, of the drop-in file or of the value is not valid");
         }
         // a host can run a second openHAB as another service
         Matcher matcher = SERVICE.matcher(controlGroup);
-        return COMMANDS.formatted(keyName, matcher.find() ? matcher.group(1) : DEFAULT_SERVICE, dropInName);
+        return commands.formatted(keyName, matcher.find() ? matcher.group(1) : DEFAULT_SERVICE, dropInName, valueName);
     }
 
     private static String readControlGroup() {
