@@ -12,21 +12,34 @@
  */
 package org.openhab.core.io.rest.secrets.internal;
 
+import java.security.Principal;
 import java.util.Arrays;
+import java.util.Comparator;
+import java.util.List;
+import java.util.concurrent.CopyOnWriteArrayList;
 
 import org.eclipse.jdt.annotation.NonNullByDefault;
 import org.eclipse.jdt.annotation.Nullable;
 import org.openhab.core.auth.Role;
+import org.openhab.core.auth.UserRegistry;
 import org.openhab.core.config.core.variable.VariableContext;
 import org.openhab.core.io.rest.JSONResponse;
 import org.openhab.core.io.rest.RESTConstants;
 import org.openhab.core.io.rest.RESTResource;
 import org.openhab.core.io.rest.secrets.EncryptRequestDTO;
 import org.openhab.core.io.rest.secrets.EncryptedValueDTO;
+import org.openhab.core.io.rest.secrets.EncryptionKeyDTO;
+import org.openhab.core.io.rest.secrets.EncryptionKeyRequestDTO;
+import org.openhab.core.io.rest.secrets.RecoveryKeyDTO;
 import org.openhab.core.io.rest.secrets.SecretsStatusDTO;
+import org.openhab.core.net.HttpServiceUtil;
+import org.openhab.core.secrets.EncryptionKeyException;
+import org.openhab.core.secrets.EncryptionKeyManager;
+import org.openhab.core.secrets.EncryptionKeyState;
 import org.openhab.core.secrets.PlatformSecureStorage;
 import org.openhab.core.secrets.SecretProviderException;
 import org.openhab.core.secrets.SecretService;
+import org.osgi.framework.BundleContext;
 import org.osgi.service.component.annotations.Activate;
 import org.osgi.service.component.annotations.Component;
 import org.osgi.service.component.annotations.Reference;
@@ -48,18 +61,24 @@ import io.swagger.v3.oas.annotations.responses.ApiResponse;
 import io.swagger.v3.oas.annotations.security.SecurityRequirement;
 import io.swagger.v3.oas.annotations.tags.Tag;
 import jakarta.annotation.security.RolesAllowed;
+import jakarta.servlet.http.HttpServletRequest;
 import jakarta.ws.rs.Consumes;
 import jakarta.ws.rs.GET;
 import jakarta.ws.rs.POST;
 import jakarta.ws.rs.Path;
 import jakarta.ws.rs.PathParam;
 import jakarta.ws.rs.Produces;
+import jakarta.ws.rs.core.Context;
+import jakarta.ws.rs.core.HttpHeaders;
 import jakarta.ws.rs.core.MediaType;
 import jakarta.ws.rs.core.Response;
 import jakarta.ws.rs.core.Response.Status;
+import jakarta.ws.rs.core.SecurityContext;
 
 /**
- * The REST resource of the Secrets API. No endpoint returns the value of a secret or decrypts a value.
+ * The REST resource of the Secrets API. No endpoint returns the value of a secret or decrypts a value. The only key
+ * material that leaves the server is a recovery key, once, over a private connection and after the user entered the
+ * password again.
  *
  * @author Christopher Smith - Initial contribution
  */
@@ -79,14 +98,34 @@ public class SecretsResource implements RESTResource {
 
     private final Logger logger = LoggerFactory.getLogger(SecretsResource.class);
     private final SecretService secretService;
+    private final UserConfirmation userConfirmation;
+    private final int httpsPort;
+    private final List<EncryptionKeyManager> keyManagers = new CopyOnWriteArrayList<>();
 
     // registered only while a backend is available
     @Reference(cardinality = ReferenceCardinality.OPTIONAL, policy = ReferencePolicy.DYNAMIC)
     protected volatile @Nullable PlatformSecureStorage platformSecureStorage;
 
     @Activate
-    public SecretsResource(final @Reference SecretService secretService) {
+    public SecretsResource(final @Reference SecretService secretService, final @Reference UserRegistry userRegistry,
+            BundleContext bundleContext) {
+        this(secretService, new UserConfirmation(userRegistry),
+                HttpServiceUtil.getHttpServicePortSecure(bundleContext));
+    }
+
+    SecretsResource(SecretService secretService, UserConfirmation userConfirmation, int httpsPort) {
         this.secretService = secretService;
+        this.userConfirmation = userConfirmation;
+        this.httpsPort = httpsPort;
+    }
+
+    @Reference(cardinality = ReferenceCardinality.MULTIPLE, policy = ReferencePolicy.DYNAMIC)
+    protected void addEncryptionKeyManager(EncryptionKeyManager keyManager) {
+        keyManagers.add(keyManager);
+    }
+
+    protected void removeEncryptionKeyManager(EncryptionKeyManager keyManager) {
+        keyManagers.remove(keyManager);
     }
 
     @GET
@@ -94,13 +133,16 @@ public class SecretsResource implements RESTResource {
     @Produces(MediaType.APPLICATION_JSON)
     @Operation(operationId = "getSecretsStatus", summary = "Get the providers of the Secrets API and the backend that seals their credentials.", responses = {
             @ApiResponse(responseCode = "200", description = "OK", content = @Content(schema = @Schema(implementation = SecretsStatusDTO.class))) })
-    public Response getStatus() {
+    public Response getStatus(@Context HttpServletRequest httpRequest) {
         PlatformSecureStorage storage = platformSecureStorage;
         return Response
                 .ok(new SecretsStatusDTO(secretService.getSecretProviderIds().stream().sorted().toList(),
                         secretService.getDefaultSecretProviderId().orElse(null),
                         secretService.getEncryptionProviderIds().stream().sorted().toList(),
-                        storage == null ? null : storage.getBackendId()))
+                        storage == null ? null : storage.getBackendId(),
+                        keyManagers.stream().map(SecretsResource::toDTO)
+                                .sorted(Comparator.comparing(EncryptionKeyDTO::provider)).toList(),
+                        UserConfirmation.isPrivateConnection(httpRequest), httpsPort > 0 ? httpsPort : null))
                 .cacheControl(RESTConstants.CACHE_CONTROL).build();
     }
 
@@ -138,5 +180,138 @@ public class SecretsResource implements RESTResource {
         } finally {
             Arrays.fill(plaintext, '\0');
         }
+    }
+
+    @POST
+    @Path("{provider}/key/recovery")
+    @Consumes(MediaType.APPLICATION_JSON)
+    @Produces(MediaType.APPLICATION_JSON)
+    @Operation(operationId = "takeEncryptionRecoveryKey", summary = "Get the recovery key of an encryption provider. The server returns it only once.", responses = {
+            @ApiResponse(responseCode = "200", description = "OK", content = @Content(schema = @Schema(implementation = RecoveryKeyDTO.class))),
+            @ApiResponse(responseCode = "403", description = "The connection is not private, or the password is wrong."),
+            @ApiResponse(responseCode = "404", description = "No key management for this provider."),
+            @ApiResponse(responseCode = "409", description = "There is no key, or the recovery key was already returned."),
+            @ApiResponse(responseCode = "429", description = "Too many wrong passwords."),
+            @ApiResponse(responseCode = "503", description = "The key is not available at the moment.") })
+    public Response takeRecoveryKey(@Context HttpServletRequest httpRequest, @Context SecurityContext securityContext,
+            @PathParam("provider") @Parameter(description = "id of the encryption provider") String providerId,
+            @Parameter(description = "the password of the user", required = true) @Nullable EncryptionKeyRequestDTO request) {
+        return manageKey(httpRequest, securityContext, providerId, request, keyManager -> {
+            char[] recoveryKey = keyManager.takeRecoveryKey();
+            try {
+                logger.info("Showed the recovery key of the encryption provider '{}' to the user '{}'", providerId,
+                        userName(securityContext));
+                return Response.ok(new RecoveryKeyDTO(new String(recoveryKey)))
+                        .header(HttpHeaders.CACHE_CONTROL, "no-store").build();
+            } finally {
+                Arrays.fill(recoveryKey, '\0');
+            }
+        });
+    }
+
+    @POST
+    @Path("{provider}/key/restore")
+    @Consumes(MediaType.APPLICATION_JSON)
+    @Produces(MediaType.APPLICATION_JSON)
+    @Operation(operationId = "restoreEncryptionKey", summary = "Use the key of a recovery key on this host.", responses = {
+            @ApiResponse(responseCode = "200", description = "OK", content = @Content(schema = @Schema(implementation = EncryptionKeyDTO.class))),
+            @ApiResponse(responseCode = "400", description = "The recovery key is missing or not valid."),
+            @ApiResponse(responseCode = "403", description = "The connection is not private, or the password is wrong."),
+            @ApiResponse(responseCode = "404", description = "No key management for this provider."),
+            @ApiResponse(responseCode = "409", description = "The host has another key, or openHAB cannot write the key."),
+            @ApiResponse(responseCode = "429", description = "Too many wrong passwords."),
+            @ApiResponse(responseCode = "503", description = "The key is not available at the moment.") })
+    public Response restoreKey(@Context HttpServletRequest httpRequest, @Context SecurityContext securityContext,
+            @PathParam("provider") @Parameter(description = "id of the encryption provider") String providerId,
+            @Parameter(description = "the password of the user and the recovery key", required = true) @Nullable EncryptionKeyRequestDTO request) {
+        String text = request == null ? null : request.recoveryKey();
+        if (text == null || text.isBlank()) {
+            return JSONResponse.createErrorResponse(Status.BAD_REQUEST, "recoveryKey is required");
+        }
+        boolean replace = request != null && Boolean.TRUE.equals(request.replace());
+        return manageKey(httpRequest, securityContext, providerId, request, keyManager -> {
+            char[] recoveryKey = text.toCharArray();
+            try {
+                keyManager.restoreKey(recoveryKey, replace);
+            } finally {
+                Arrays.fill(recoveryKey, '\0');
+            }
+            logger.info("The user '{}' restored the key of the encryption provider '{}'", userName(securityContext),
+                    providerId);
+            return Response.ok(toDTO(keyManager)).cacheControl(RESTConstants.CACHE_CONTROL).build();
+        });
+    }
+
+    @POST
+    @Path("{provider}/key/reset")
+    @Consumes(MediaType.APPLICATION_JSON)
+    @Produces(MediaType.APPLICATION_JSON)
+    @Operation(operationId = "resetEncryptionKey", summary = "Replace the key of an encryption provider. Every value that the old key encrypted stops working.", responses = {
+            @ApiResponse(responseCode = "200", description = "OK", content = @Content(schema = @Schema(implementation = EncryptionKeyDTO.class))),
+            @ApiResponse(responseCode = "403", description = "The connection is not private, or the password is wrong."),
+            @ApiResponse(responseCode = "404", description = "No key management for this provider."),
+            @ApiResponse(responseCode = "409", description = "There is no key, or openHAB cannot write the key."),
+            @ApiResponse(responseCode = "429", description = "Too many wrong passwords."),
+            @ApiResponse(responseCode = "503", description = "The key is not available at the moment.") })
+    public Response resetKey(@Context HttpServletRequest httpRequest, @Context SecurityContext securityContext,
+            @PathParam("provider") @Parameter(description = "id of the encryption provider") String providerId,
+            @Parameter(description = "the password of the user", required = true) @Nullable EncryptionKeyRequestDTO request) {
+        return manageKey(httpRequest, securityContext, providerId, request, keyManager -> {
+            keyManager.resetKey();
+            logger.info("The user '{}' replaced the key of the encryption provider '{}'", userName(securityContext),
+                    providerId);
+            return Response.ok(toDTO(keyManager)).cacheControl(RESTConstants.CACHE_CONTROL).build();
+        });
+    }
+
+    private interface KeyAction {
+        Response run(EncryptionKeyManager keyManager) throws EncryptionKeyException;
+    }
+
+    private Response manageKey(HttpServletRequest httpRequest, SecurityContext securityContext, String providerId,
+            @Nullable EncryptionKeyRequestDTO request, KeyAction action) {
+        // checked first, because the password itself must not cross the network in plaintext
+        if (!UserConfirmation.isPrivateConnection(httpRequest)) {
+            return JSONResponse.createErrorResponse(Status.FORBIDDEN,
+                    "This action needs HTTPS or a browser on the openHAB host");
+        }
+        EncryptionKeyManager keyManager = keyManagers.stream()
+                .filter(manager -> providerId.equals(manager.getProviderId())).findFirst().orElse(null);
+        if (keyManager == null) {
+            return JSONResponse.createErrorResponse(Status.NOT_FOUND,
+                    "No key management for the encryption provider '" + providerId + "'");
+        }
+        switch (userConfirmation.confirm(securityContext.getUserPrincipal(),
+                request == null ? null : request.password())) {
+            case WRONG_PASSWORD:
+                logger.warn("Wrong password for an action on the key of the encryption provider '{}'", providerId);
+                return JSONResponse.createErrorResponse(Status.FORBIDDEN, "The password is wrong");
+            case TOO_MANY_ATTEMPTS:
+                return JSONResponse.createErrorResponse(Status.TOO_MANY_REQUESTS,
+                        "Too many wrong passwords. Wait a few seconds and try again");
+            default:
+                break;
+        }
+        try {
+            return action.run(keyManager);
+        } catch (EncryptionKeyException e) {
+            Status status = switch (e.getReason()) {
+                case INVALID_RECOVERY_KEY -> Status.BAD_REQUEST;
+                case UNAVAILABLE -> Status.SERVICE_UNAVAILABLE;
+                default -> Status.CONFLICT;
+            };
+            return JSONResponse.createErrorResponse(status, String.valueOf(e.getMessage()));
+        }
+    }
+
+    private static @Nullable String userName(SecurityContext securityContext) {
+        Principal principal = securityContext.getUserPrincipal();
+        return principal == null ? null : principal.getName();
+    }
+
+    private static EncryptionKeyDTO toDTO(EncryptionKeyManager keyManager) {
+        EncryptionKeyState state = keyManager.getKeyState();
+        return new EncryptionKeyDTO(keyManager.getProviderId(), state.keyId(), state.recoveryKeyShown(),
+                state.writable(), state.problem());
     }
 }

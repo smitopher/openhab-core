@@ -16,6 +16,7 @@ import static org.junit.jupiter.api.Assertions.*;
 import static org.mockito.ArgumentMatchers.*;
 import static org.mockito.Mockito.*;
 
+import java.util.ArrayList;
 import java.util.List;
 import java.util.Optional;
 import java.util.Set;
@@ -29,16 +30,28 @@ import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.CsvSource;
 import org.mockito.Mock;
 import org.mockito.junit.jupiter.MockitoExtension;
+import org.openhab.core.auth.Authentication;
+import org.openhab.core.auth.AuthenticationException;
 import org.openhab.core.auth.Role;
+import org.openhab.core.auth.UserRegistry;
+import org.openhab.core.auth.UsernamePasswordCredentials;
 import org.openhab.core.io.rest.secrets.EncryptRequestDTO;
 import org.openhab.core.io.rest.secrets.EncryptedValueDTO;
+import org.openhab.core.io.rest.secrets.EncryptionKeyDTO;
+import org.openhab.core.io.rest.secrets.EncryptionKeyRequestDTO;
+import org.openhab.core.io.rest.secrets.RecoveryKeyDTO;
 import org.openhab.core.io.rest.secrets.SecretsStatusDTO;
+import org.openhab.core.secrets.EncryptionKeyException;
+import org.openhab.core.secrets.EncryptionKeyManager;
+import org.openhab.core.secrets.EncryptionKeyState;
 import org.openhab.core.secrets.PlatformSecureStorage;
 import org.openhab.core.secrets.SecretProviderException;
 import org.openhab.core.secrets.SecretService;
 
 import jakarta.annotation.security.RolesAllowed;
+import jakarta.servlet.http.HttpServletRequest;
 import jakarta.ws.rs.core.Response;
+import jakarta.ws.rs.core.SecurityContext;
 
 /**
  * Tests {@link SecretsResource}.
@@ -54,11 +67,15 @@ public class SecretsResourceTest {
 
     private @Mock @NonNullByDefault({}) SecretService secretService;
     private @Mock @NonNullByDefault({}) PlatformSecureStorage storage;
+    private @Mock @NonNullByDefault({}) UserRegistry userRegistry;
+    private @Mock @NonNullByDefault({}) HttpServletRequest httpRequest;
+    private @Mock @NonNullByDefault({}) SecurityContext securityContext;
+    private @Mock @NonNullByDefault({}) EncryptionKeyManager keyManager;
     private @NonNullByDefault({}) SecretsResource resource;
 
     @BeforeEach
     public void setUp() {
-        resource = new SecretsResource(secretService);
+        resource = new SecretsResource(secretService, new UserConfirmation(userRegistry), 8443);
     }
 
     @Test
@@ -75,16 +92,22 @@ public class SecretsResourceTest {
         when(secretService.getEncryptionProviderIds()).thenReturn(Set.of("openbao", "local"));
         when(storage.getBackendId()).thenReturn("software");
         resource.platformSecureStorage = storage;
+        when(httpRequest.isSecure()).thenReturn(true);
+        addKeyManager();
 
-        assertEquals(new SecretsStatusDTO(List.of("openbao"), "openbao", List.of("local", "openbao"), "software"),
-                resource.getStatus().getEntity());
+        assertEquals(
+                new SecretsStatusDTO(List.of("openbao"), "openbao", List.of("local", "openbao"), "software",
+                        List.of(new EncryptionKeyDTO("local", "b5cf0504", true, true, null)), true, 8443),
+                resource.getStatus(httpRequest).getEntity());
     }
 
     @Test
     public void statusWorksWithoutAddOnsAndBackend() {
+        when(httpRequest.getRemoteAddr()).thenReturn("192.0.2.7");
         when(secretService.getDefaultSecretProviderId()).thenReturn(Optional.empty());
 
-        assertEquals(new SecretsStatusDTO(List.of(), null, List.of(), null), resource.getStatus().getEntity());
+        assertEquals(new SecretsStatusDTO(List.of(), null, List.of(), null, List.of(), false, 8443),
+                resource.getStatus(httpRequest).getEntity());
     }
 
     @Test
@@ -137,5 +160,146 @@ public class SecretsResourceTest {
     @Test
     public void theRequestDoesNotPrintItsValue() {
         assertFalse(REQUEST.toString().contains(VALUE));
+    }
+
+    private void addKeyManager() {
+        lenient().when(keyManager.getProviderId()).thenReturn("local");
+        lenient().when(keyManager.getKeyState()).thenReturn(new EncryptionKeyState("b5cf0504", true, true, null));
+        resource.addEncryptionKeyManager(keyManager);
+    }
+
+    /**
+     * An admin with the password "admin-password" on this host.
+     */
+    private void logIn() throws AuthenticationException {
+        addKeyManager();
+        lenient().when(httpRequest.getRemoteAddr()).thenReturn("127.0.0.1");
+        lenient().when(securityContext.getUserPrincipal()).thenReturn(() -> "admin");
+        lenient().when(userRegistry.authenticate(any())).thenAnswer(invocation -> {
+            UsernamePasswordCredentials credentials = invocation.getArgument(0);
+            if ("admin".equals(credentials.getUsername()) && "admin-password".equals(credentials.getPassword())) {
+                return new Authentication("admin", Role.ADMIN);
+            }
+            throw new AuthenticationException("wrong");
+        });
+    }
+
+    private static EncryptionKeyRequestDTO request(@Nullable String password, @Nullable String recoveryKey,
+            @Nullable Boolean replace) {
+        return new EncryptionKeyRequestDTO(password, recoveryKey, replace);
+    }
+
+    @Test
+    public void returnsTheRecoveryKeyAndClearsIt() throws Exception {
+        logIn();
+        char[] recoveryKey = "ABCD-EFGH".toCharArray();
+        when(keyManager.takeRecoveryKey()).thenReturn(recoveryKey);
+
+        Response response = resource.takeRecoveryKey(httpRequest, securityContext, "local",
+                request("admin-password", null, null));
+
+        assertEquals(200, response.getStatus());
+        assertEquals(new RecoveryKeyDTO("ABCD-EFGH"), response.getEntity());
+        assertEquals("no-store", response.getHeaderString("Cache-Control"));
+        assertArrayEquals(new char[9], recoveryKey);
+    }
+
+    @Test
+    public void restoresAndResetsTheKey() throws Exception {
+        logIn();
+        List<String> seen = new ArrayList<>();
+        doAnswer(invocation -> seen.add(new String((char[]) invocation.getArgument(0)))).when(keyManager)
+                .restoreKey(any(), anyBoolean());
+
+        assertEquals(200,
+                resource.restoreKey(httpRequest, securityContext, "local", request("admin-password", "ABCD", null))
+                        .getStatus());
+        verify(keyManager).restoreKey(any(), eq(false));
+        assertEquals(200,
+                resource.restoreKey(httpRequest, securityContext, "local", request("admin-password", "ABCD", true))
+                        .getStatus());
+        verify(keyManager).restoreKey(any(), eq(true));
+        assertEquals(List.of("ABCD", "ABCD"), seen);
+
+        assertEquals(200, resource
+                .resetKey(httpRequest, securityContext, "local", request("admin-password", null, null)).getStatus());
+        verify(keyManager).resetKey();
+    }
+
+    @Test
+    public void keyActionsNeedThePassword() throws Exception {
+        logIn();
+        assertEquals(403, resource.takeRecoveryKey(httpRequest, securityContext, "local", request("wrong", null, null))
+                .getStatus());
+        // the right password must wait after a wrong one, so that nobody can guess fast
+        assertEquals(429, resource
+                .resetKey(httpRequest, securityContext, "local", request("admin-password", null, null)).getStatus());
+        verify(keyManager, never()).takeRecoveryKey();
+        verify(keyManager, never()).resetKey();
+    }
+
+    @Test
+    public void keyActionsRefuseAMissingPasswordAndAMissingUser() throws Exception {
+        logIn();
+        assertEquals(403, resource.resetKey(httpRequest, securityContext, "local", null).getStatus());
+        resource = new SecretsResource(secretService, new UserConfirmation(userRegistry), -1);
+        addKeyManager();
+        when(securityContext.getUserPrincipal()).thenReturn(null);
+        assertEquals(403, resource
+                .resetKey(httpRequest, securityContext, "local", request("admin-password", null, null)).getStatus());
+        verify(keyManager, never()).resetKey();
+    }
+
+    @Test
+    public void keyActionsNeedAPrivateConnection() throws Exception {
+        logIn();
+        when(httpRequest.getRemoteAddr()).thenReturn("192.0.2.7");
+        assertEquals(403,
+                resource.takeRecoveryKey(httpRequest, securityContext, "local", request("admin-password", null, null))
+                        .getStatus());
+        verify(userRegistry, never()).authenticate(any());
+        verify(keyManager, never()).takeRecoveryKey();
+    }
+
+    @ParameterizedTest
+    @CsvSource({ "true,192.0.2.7,,,true", "false,192.0.2.7,,,false", "false,127.0.0.1,,,true", "false,::1,,,true",
+            "false,127.0.0.1,192.0.2.7,,false", "false,127.0.0.1,192.0.2.7,http,false",
+            "false,127.0.0.1,192.0.2.7,https,true" })
+    public void knowsAPrivateConnection(boolean secure, String address, @Nullable String forwardedFor,
+            @Nullable String forwardedProtocol, boolean expected) {
+        lenient().when(httpRequest.isSecure()).thenReturn(secure);
+        lenient().when(httpRequest.getRemoteAddr()).thenReturn(address);
+        lenient().when(httpRequest.getHeader("X-Forwarded-For")).thenReturn(forwardedFor);
+        lenient().when(httpRequest.getHeader("X-Forwarded-Proto")).thenReturn(forwardedProtocol);
+        assertEquals(expected, UserConfirmation.isPrivateConnection(httpRequest));
+    }
+
+    @ParameterizedTest
+    @CsvSource({ "NO_KEY,409", "ALREADY_SHOWN,409", "INVALID_RECOVERY_KEY,400", "OTHER_KEY_EXISTS,409", "READ_ONLY,409",
+            "UNAVAILABLE,503" })
+    public void reportsWhyAKeyActionFailed(EncryptionKeyException.Reason reason, int status) throws Exception {
+        logIn();
+        doThrow(new EncryptionKeyException(reason, "why")).when(keyManager).restoreKey(any(), anyBoolean());
+        assertEquals(status,
+                resource.restoreKey(httpRequest, securityContext, "local", request("admin-password", "ABCD", null))
+                        .getStatus());
+    }
+
+    @Test
+    public void reportsAProviderWithoutKeyManagementAndAMissingRecoveryKey() throws Exception {
+        logIn();
+        assertEquals(404, resource
+                .resetKey(httpRequest, securityContext, "openbao", request("admin-password", null, null)).getStatus());
+        assertEquals(400, resource
+                .restoreKey(httpRequest, securityContext, "local", request("admin-password", " ", null)).getStatus());
+        resource.removeEncryptionKeyManager(keyManager);
+        assertEquals(404, resource
+                .resetKey(httpRequest, securityContext, "local", request("admin-password", null, null)).getStatus());
+    }
+
+    @Test
+    public void theKeyDTOsDoNotPrintASecret() {
+        assertFalse(request("admin-password", "ABCD", true).toString().matches(".*(admin-password|ABCD).*"));
+        assertFalse(new RecoveryKeyDTO("ABCD").toString().contains("ABCD"));
     }
 }
