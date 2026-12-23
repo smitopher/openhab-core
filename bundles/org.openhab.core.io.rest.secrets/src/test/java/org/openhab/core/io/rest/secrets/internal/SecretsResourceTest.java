@@ -40,6 +40,7 @@ import org.openhab.core.io.rest.secrets.EncryptedValueDTO;
 import org.openhab.core.io.rest.secrets.EncryptionKeyDTO;
 import org.openhab.core.io.rest.secrets.EncryptionKeyRequestDTO;
 import org.openhab.core.io.rest.secrets.RecoveryKeyDTO;
+import org.openhab.core.io.rest.secrets.SecretStoreUserRequestDTO;
 import org.openhab.core.io.rest.secrets.SecretsStatusDTO;
 import org.openhab.core.secrets.EncryptionKeyException;
 import org.openhab.core.secrets.EncryptionKeyManager;
@@ -47,6 +48,7 @@ import org.openhab.core.secrets.EncryptionKeyState;
 import org.openhab.core.secrets.PlatformSecureStorage;
 import org.openhab.core.secrets.SecretProviderException;
 import org.openhab.core.secrets.SecretService;
+import org.openhab.core.secrets.SecretStoreUserManager;
 
 import jakarta.annotation.security.RolesAllowed;
 import jakarta.servlet.http.HttpServletRequest;
@@ -71,6 +73,7 @@ public class SecretsResourceTest {
     private @Mock @NonNullByDefault({}) HttpServletRequest httpRequest;
     private @Mock @NonNullByDefault({}) SecurityContext securityContext;
     private @Mock @NonNullByDefault({}) EncryptionKeyManager keyManager;
+    private @Mock @NonNullByDefault({}) SecretStoreUserManager userManager;
     private @NonNullByDefault({}) SecretsResource resource;
 
     @BeforeEach
@@ -322,8 +325,64 @@ public class SecretsResourceTest {
         assertEquals(404, resource.createKey(securityContext, "openbao").getStatus());
     }
 
+    private int setUserPassword(String provider, @Nullable String password, @Nullable String newPassword) {
+        return resource.setUserPassword(httpRequest, securityContext, provider, "alice",
+                new SecretStoreUserRequestDTO(password, newPassword)).getStatus();
+    }
+
+    private void addUserManager() {
+        lenient().when(userManager.getId()).thenReturn("openbao");
+        resource.addSecretStoreUserManager(userManager);
+    }
+
+    @Test
+    public void setsThePasswordOfAStoreUserAndClearsIt() throws Exception {
+        logIn();
+        addUserManager();
+        char[][] seen = new char[2][];
+        doAnswer(invocation -> {
+            seen[0] = invocation.getArgument(1);
+            seen[1] = seen[0].clone();
+            return null;
+        }).when(userManager).setUserPassword(eq("alice"), any());
+
+        assertEquals(204, setUserPassword("openbao", "admin-password", VALUE));
+        assertEquals(VALUE, new String(seen[1]));
+        assertArrayEquals(new char[VALUE.length()], seen[0]);
+    }
+
+    @Test
+    public void aStoreUserNeedsAPrivateConnectionAndThePassword() throws Exception {
+        logIn();
+        addUserManager();
+        when(httpRequest.getRemoteAddr()).thenReturn("192.0.2.7");
+        assertEquals(403, setUserPassword("openbao", "admin-password", VALUE));
+        verify(userRegistry, never()).authenticate(any());
+
+        when(httpRequest.getRemoteAddr()).thenReturn("127.0.0.1");
+        assertEquals(403, setUserPassword("openbao", "wrong", VALUE));
+        assertEquals(429, setUserPassword("openbao", "admin-password", VALUE));
+        verify(userManager, never()).setUserPassword(any(), any());
+    }
+
+    @Test
+    public void reportsWhyItSetNoPasswordOfAStoreUser() throws Exception {
+        logIn();
+        assertEquals(404, setUserPassword("openbao", "admin-password", VALUE));
+        addUserManager();
+        assertEquals(400, setUserPassword("openbao", "admin-password", null));
+        assertEquals(400, setUserPassword("openbao", "admin-password", ""));
+        doThrow(new IllegalArgumentException("name")).doThrow(new SecretProviderException("sealed")).when(userManager)
+                .setUserPassword(any(), any());
+        assertEquals(400, setUserPassword("openbao", "admin-password", VALUE));
+        assertEquals(503, setUserPassword("openbao", "admin-password", VALUE));
+        resource.removeSecretStoreUserManager(userManager);
+        assertEquals(404, setUserPassword("openbao", "admin-password", VALUE));
+    }
+
     @Test
     public void theKeyDTOsDoNotPrintASecret() {
+        assertFalse(new SecretStoreUserRequestDTO("admin-password", VALUE).toString().matches(".*(admin|correct).*"));
         assertFalse(request("admin-password", "ABCD", true).toString().matches(".*(admin-password|ABCD).*"));
         assertFalse(new RecoveryKeyDTO("ABCD").toString().contains("ABCD"));
     }
