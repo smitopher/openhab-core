@@ -31,6 +31,7 @@ import org.openhab.core.io.rest.secrets.EncryptedValueDTO;
 import org.openhab.core.io.rest.secrets.EncryptionKeyDTO;
 import org.openhab.core.io.rest.secrets.EncryptionKeyRequestDTO;
 import org.openhab.core.io.rest.secrets.RecoveryKeyDTO;
+import org.openhab.core.io.rest.secrets.SecretStoreUserRequestDTO;
 import org.openhab.core.io.rest.secrets.SecretsStatusDTO;
 import org.openhab.core.net.HttpServiceUtil;
 import org.openhab.core.secrets.EncryptionKeyException;
@@ -39,6 +40,7 @@ import org.openhab.core.secrets.EncryptionKeyState;
 import org.openhab.core.secrets.PlatformSecureStorage;
 import org.openhab.core.secrets.SecretProviderException;
 import org.openhab.core.secrets.SecretService;
+import org.openhab.core.secrets.SecretStoreUserManager;
 import org.osgi.framework.BundleContext;
 import org.osgi.service.component.annotations.Activate;
 import org.osgi.service.component.annotations.Component;
@@ -65,6 +67,7 @@ import jakarta.servlet.http.HttpServletRequest;
 import jakarta.ws.rs.Consumes;
 import jakarta.ws.rs.GET;
 import jakarta.ws.rs.POST;
+import jakarta.ws.rs.PUT;
 import jakarta.ws.rs.Path;
 import jakarta.ws.rs.PathParam;
 import jakarta.ws.rs.Produces;
@@ -101,6 +104,7 @@ public class SecretsResource implements RESTResource {
     private final UserConfirmation userConfirmation;
     private final int httpsPort;
     private final List<EncryptionKeyManager> keyManagers = new CopyOnWriteArrayList<>();
+    private final List<SecretStoreUserManager> userManagers = new CopyOnWriteArrayList<>();
 
     // registered only while a backend is available
     @Reference(cardinality = ReferenceCardinality.OPTIONAL, policy = ReferencePolicy.DYNAMIC)
@@ -126,6 +130,15 @@ public class SecretsResource implements RESTResource {
 
     protected void removeEncryptionKeyManager(EncryptionKeyManager keyManager) {
         keyManagers.remove(keyManager);
+    }
+
+    @Reference(cardinality = ReferenceCardinality.MULTIPLE, policy = ReferencePolicy.DYNAMIC)
+    protected void addSecretStoreUserManager(SecretStoreUserManager userManager) {
+        userManagers.add(userManager);
+    }
+
+    protected void removeSecretStoreUserManager(SecretStoreUserManager userManager) {
+        userManagers.remove(userManager);
     }
 
     @GET
@@ -284,32 +297,89 @@ public class SecretsResource implements RESTResource {
         });
     }
 
+    @PUT
+    @Path("{provider}/users/{userName}")
+    @Consumes(MediaType.APPLICATION_JSON)
+    @Operation(operationId = "setSecretStoreUserPassword", summary = "Create a user who can log in to the user interface of a secrets store, or change the password of the user.", responses = {
+            @ApiResponse(responseCode = "204", description = "OK"),
+            @ApiResponse(responseCode = "400", description = "The new password is missing, or the user name is not valid."),
+            @ApiResponse(responseCode = "403", description = "The connection is not private, or the password is wrong."),
+            @ApiResponse(responseCode = "404", description = "No user management for this provider."),
+            @ApiResponse(responseCode = "429", description = "Too many wrong passwords."),
+            @ApiResponse(responseCode = "503", description = "The secrets store does not manage users, or it is not available at the moment.") })
+    public Response setUserPassword(@Context HttpServletRequest httpRequest, @Context SecurityContext securityContext,
+            @PathParam("provider") @Parameter(description = "id of the secrets provider") String providerId,
+            @PathParam("userName") @Parameter(description = "name of the user in the secrets store") String userName,
+            @Parameter(description = "the openHAB password of the user who asks, and the new password", required = true) @Nullable SecretStoreUserRequestDTO request) {
+        String newPassword = request == null ? null : request.newPassword();
+        if (request == null || newPassword == null || newPassword.isEmpty()) {
+            return JSONResponse.createErrorResponse(Status.BAD_REQUEST, "newPassword is required");
+        }
+        SecretStoreUserManager userManager = userManagers.stream().filter(manager -> providerId.equals(manager.getId()))
+                .findFirst().orElse(null);
+        Response notFound = JSONResponse.createErrorResponse(Status.NOT_FOUND,
+                "No user management for the provider '" + providerId + "'");
+        Response refusal = confirm(httpRequest, securityContext, providerId, request.password(),
+                userManager == null ? notFound : null);
+        if (refusal != null) {
+            return refusal;
+        }
+        if (userManager == null) {
+            return notFound;
+        }
+        char[] characters = newPassword.toCharArray();
+        try {
+            userManager.setUserPassword(userName, characters);
+        } catch (IllegalArgumentException e) {
+            return JSONResponse.createErrorResponse(Status.BAD_REQUEST, String.valueOf(e.getMessage()));
+        } catch (SecretProviderException e) {
+            return JSONResponse.createErrorResponse(Status.SERVICE_UNAVAILABLE, String.valueOf(e.getMessage()));
+        } finally {
+            Arrays.fill(characters, '\0');
+        }
+        logger.info("The user '{}' set the password of the user '{}' of the secrets provider '{}'",
+                userName(securityContext), userName, providerId);
+        return Response.noContent().build();
+    }
+
     private interface KeyAction {
         Response run(EncryptionKeyManager keyManager) throws EncryptionKeyException;
     }
 
     private Response manageKey(HttpServletRequest httpRequest, SecurityContext securityContext, String providerId,
             @Nullable EncryptionKeyRequestDTO request, KeyAction action) {
+        Response refusal = confirm(httpRequest, securityContext, providerId,
+                request == null ? null : request.password(),
+                findKeyManager(providerId) == null ? noKeyManagement(providerId) : null);
+        return refusal != null ? refusal : runKeyAction(providerId, action);
+    }
+
+    /**
+     * Checks that a protected action has a private connection and the password of the user.
+     *
+     * @param notFound the answer if the provider has no such action, or <code>null</code> if it has
+     * @return the answer that refuses the action, or <code>null</code> to run it
+     */
+    private @Nullable Response confirm(HttpServletRequest httpRequest, SecurityContext securityContext,
+            String providerId, @Nullable String password, @Nullable Response notFound) {
         // checked first, because the password itself must not cross the network in plaintext
         if (!UserConfirmation.isPrivateConnection(httpRequest)) {
             return JSONResponse.createErrorResponse(Status.FORBIDDEN,
                     "This action needs HTTPS or a browser on the openHAB host");
         }
-        if (findKeyManager(providerId) == null) {
-            return noKeyManagement(providerId);
+        if (notFound != null) {
+            return notFound;
         }
-        switch (userConfirmation.confirm(securityContext.getUserPrincipal(),
-                request == null ? null : request.password())) {
+        switch (userConfirmation.confirm(securityContext.getUserPrincipal(), password)) {
             case WRONG_PASSWORD:
-                logger.warn("Wrong password for an action on the key of the encryption provider '{}'", providerId);
-                return JSONResponse.createErrorResponse(Status.FORBIDDEN, "The password is wrong");
+                logger.warn("Wrong password for a protected action on the secrets provider '{}'", providerId);
+                return JSONResponse.createErrorResponse(Status.FORBIDDEN, "Your openHAB password is wrong");
             case TOO_MANY_ATTEMPTS:
                 return JSONResponse.createErrorResponse(Status.TOO_MANY_REQUESTS,
                         "Too many wrong passwords. Wait a few seconds and try again");
             default:
-                break;
+                return null;
         }
-        return runKeyAction(providerId, action);
     }
 
     private @Nullable EncryptionKeyManager findKeyManager(String providerId) {
