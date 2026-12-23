@@ -68,4 +68,28 @@ public class SystemdCredentialSetupTest {
         assertTrue(commands.lines().filter(line -> line.contains("systemd-creds encrypt"))
                 .allMatch(line -> line.startsWith("sudo test -e ")), commands);
     }
+
+    @Test
+    public void asksForAValueInsteadOfCreatingOne() {
+        PlatformSecureStorage storage = mock(PlatformSecureStorage.class);
+        assertNull(SystemdCredentialSetup.getCommandsForValue(storage, KEY, "secrets-example", "secret_id"));
+
+        when(storage.getBackendId()).thenReturn("systemd-creds");
+        String commands = String
+                .valueOf(SystemdCredentialSetup.getCommandsForValue(storage, KEY, "secrets-example", "secret_id"));
+        assertTrue(commands.contains(" systemd-ask-password \"Enter the secret_id:\" | systemd-creds encrypt "),
+                commands);
+        // a second sudo in the pipe would take the terminal away from the question
+        assertTrue(commands.startsWith("sudo sh -c '\n"), commands);
+        assertEquals(1, commands.split("sudo ", -1).length - 1, commands);
+        assertEquals(2, commands.split("'", -1).length - 1, commands);
+        // without a sealed value, the service must stay as it is
+        assertTrue(commands.indexOf("systemd-creds encrypt") < commands.indexOf("LoadCredentialEncrypted"), commands);
+        assertTrue(commands.contains("\\nLoadCredentialEncrypted="), commands);
+        assertTrue(commands.contains("--name=" + KEY + " - /etc/credstore.openhab/" + KEY + " &&\n"), commands);
+        assertTrue(commands.contains(".service.d/secrets-example.conf &&\n"), commands);
+        assertFalse(commands.contains("urandom"), commands);
+        assertThrows(IllegalArgumentException.class,
+                () -> SystemdCredentialSetup.getCommandsForValue(storage, KEY, "secrets-example", "a\"; id"));
+    }
 }
