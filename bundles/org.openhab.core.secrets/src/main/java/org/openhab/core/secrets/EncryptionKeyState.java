@@ -25,10 +25,8 @@ import org.eclipse.jdt.annotation.Nullable;
  * @param problem why a key that exists cannot be opened, or <code>null</code>
  * @param setupCommand the shell commands with which an administrator of the host creates the missing key, or
  *            <code>null</code> if this is not necessary or not known
- * @param exposed <code>true</code> if a file in the user data protected this key in the past, for example the key of
- *            the
- *            <code>software</code> backend. An older copy of the user data then still opens the key, until a new key
- *            replaces it.
+ * @param exposed <code>true</code> if a file in the user data protected this key in the past, for example the
+ *            password of the built-in encryption. Until a new key replaces it, an older copy of the user data opens it.
  * @param starting <code>true</code> if the provider still prepares the key, so that the state changes soon
  * @param protection the id of what protects the key, for example <code>generated</code> for a password in a file of the
  *            user data or <code>systemd-creds</code> for a platform backend, or <code>null</code> if this is not known

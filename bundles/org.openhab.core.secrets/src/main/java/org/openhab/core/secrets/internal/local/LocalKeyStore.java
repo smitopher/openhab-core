@@ -43,9 +43,9 @@ import org.slf4j.LoggerFactory;
  * Keeps the key of the built-in encryption in the {@link KeyFile} in the user data, encrypted with a master password.
  * <p>
  * The key file names the source of its master password. When the settings name another source, the store opens the key
- * with the old source and encrypts it for the new one. If the new source does not work, the key stays as it is. Without
- * a
- * source in the settings, a key keeps the source that it has, because settings can arrive late.
+ * with the old source and encrypts it for the new one. If the new source does not work, the key stays as it is.
+ * <p>
+ * Without a source in the settings, a key keeps the source that it has, because settings can arrive late.
  *
  * @author Christopher Smith - Initial contribution
  */
@@ -57,7 +57,7 @@ public class LocalKeyStore {
     static final String CONFIG_FILE = "masterPasswordFile";
     static final String KEY_FILE = "key";
     static final String SHOWN_FILE = "recovery-shown";
-    static final String EXPOSED_FILE = "generated-password";
+    static final String EXPOSED_FILE = "exposed";
     private static final int MAX_RECORD_SIZE = 64;
 
     private final Logger logger = LoggerFactory.getLogger(LocalKeyStore.class);
@@ -383,9 +383,8 @@ public class LocalKeyStore {
     }
 
     /**
-     * Records the id of a key that the generated password protects. When another source protects the key later, an
-     * older
-     * copy of the user data still opens it.
+     * Records the id of a key that the generated password protects. When another source protects the key later,
+     * an older copy of the user data still opens it.
      */
     private void recordExposure(LocalKey key) {
         if (!isRecorded(EXPOSED_FILE, key)) {
