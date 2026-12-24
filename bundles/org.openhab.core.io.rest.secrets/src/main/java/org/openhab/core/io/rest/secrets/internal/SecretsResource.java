@@ -153,6 +153,7 @@ public class SecretsResource implements RESTResource {
                         secretService.getDefaultSecretProviderId().orElse(null),
                         secretService.getEncryptionProviderIds().stream().sorted().toList(),
                         secretService.getDefaultEncryptionProviderId().orElse(null),
+                        secretService.isPasswordEncryptionEnabled().orElse(null),
                         storage == null ? null : storage.getBackendId(),
                         keyManagers.stream().map(SecretsResource::toDTO)
                                 .sorted(Comparator.comparing(EncryptionKeyDTO::provider)).toList(),
@@ -417,6 +418,7 @@ public class SecretsResource implements RESTResource {
     private static EncryptionKeyDTO toDTO(EncryptionKeyManager keyManager) {
         EncryptionKeyState state = keyManager.getKeyState();
         return new EncryptionKeyDTO(keyManager.getProviderId(), state.keyId(), state.recoveryKeyShown(),
-                state.writable(), state.problem(), state.setupCommand(), state.exposed(), state.starting());
+                state.writable(), state.problem(), state.setupCommand(), state.exposed(), state.starting(),
+                state.protection(), state.warning());
     }
 }

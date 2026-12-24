@@ -17,7 +17,8 @@ import org.eclipse.jdt.annotation.NonNullByDefault;
 /**
  * Encrypts values for <code>${ENCRYPTED:provider/ciphertext}</code> references and decrypts them.
  * <p>
- * Secrets add-ons register implementations as OSGi services. Core ships no implementation.
+ * Core has a built-in implementation with the id <code>local</code>. Secrets add-ons register other implementations as
+ * OSGi services.
  * <p>
  * The context binds a ciphertext to one configuration parameter. A ciphertext must decrypt only with the context that
  * was used to encrypt it. Implementations can be called from any thread and must be thread-safe. They must not log

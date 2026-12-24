@@ -402,12 +402,12 @@ public class SecretServiceImplTest {
     }
 
     @Test
-    public void defaultEncryptionProviderIsTheConfiguredOrTheOnlyOne() {
+    public void defaultEncryptionProviderIsTheConfiguredOrTheBuiltInOne() {
+        assertEquals(Optional.empty(), secretService.getDefaultEncryptionProviderId());
+        add(new ReversingEncryptionProvider("openbao"));
         assertEquals(Optional.empty(), secretService.getDefaultEncryptionProviderId());
         add(new ReversingEncryptionProvider("local"));
         assertEquals(Optional.of("local"), secretService.getDefaultEncryptionProviderId());
-        add(new ReversingEncryptionProvider("openbao"));
-        assertEquals(Optional.empty(), secretService.getDefaultEncryptionProviderId());
 
         notifications.clear();
         secretService.modified(Map.of(SecretServiceImpl.CONFIG_DEFAULT_ENCRYPTION_PROVIDER, " openbao "));
@@ -422,6 +422,21 @@ public class SecretServiceImplTest {
                 null);
         assertNotNull(options);
         assertEquals(List.of("local", "openbao"), options.stream().map(ParameterOption::getValue).toList());
+    }
+
+    @Test
+    public void reportsTheChoiceToEncryptPasswords() {
+        assertEquals(Optional.empty(), secretService.isPasswordEncryptionEnabled());
+        for (Object on : List.of("on", "ON", true)) {
+            secretService.modified(Map.of(SecretServiceImpl.CONFIG_PASSWORD_ENCRYPTION, on));
+            assertEquals(Optional.of(true), secretService.isPasswordEncryptionEnabled());
+        }
+        for (Object off : List.of("off", false)) {
+            secretService.modified(Map.of(SecretServiceImpl.CONFIG_PASSWORD_ENCRYPTION, off));
+            assertEquals(Optional.of(false), secretService.isPasswordEncryptionEnabled());
+        }
+        secretService.modified(Map.of(SecretServiceImpl.CONFIG_PASSWORD_ENCRYPTION, "maybe"));
+        assertEquals(Optional.empty(), secretService.isPasswordEncryptionEnabled());
     }
 
     @Test

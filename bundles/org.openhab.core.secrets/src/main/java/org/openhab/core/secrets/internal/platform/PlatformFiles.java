@@ -44,12 +44,12 @@ import org.openhab.core.secrets.PlatformKeyException;
 import org.slf4j.LoggerFactory;
 
 /**
- * File helpers that the platform backends share.
+ * File helpers that the platform backends and the built-in encryption share.
  *
  * @author Christopher Smith - Initial contribution
  */
 @NonNullByDefault
-final class PlatformFiles {
+public final class PlatformFiles {
 
     // A name is also a file name, so it is limited to 255 characters
     private static final Pattern NAME_PATTERN = Pattern.compile("[A-Za-z0-9][A-Za-z0-9._-]{0,254}");
@@ -96,7 +96,7 @@ final class PlatformFiles {
     /**
      * Reads a regular file without following links.
      */
-    static byte[] read(Path path, int maxSize) throws PlatformKeyException {
+    public static byte[] read(Path path, int maxSize) throws PlatformKeyException {
         try {
             BasicFileAttributes attributes = Files.readAttributes(path, BasicFileAttributes.class,
                     LinkOption.NOFOLLOW_LINKS);
@@ -128,10 +128,33 @@ final class PlatformFiles {
     }
 
     /**
+     * Checks the permissions that {@link #write(Path, String, byte[])} gives to a file.
+     *
+     * @return <code>false</code> if another account can have access to the file
+     */
+    public static boolean isOwnerOnly(Path path) throws PlatformKeyException {
+        try {
+            Set<String> views = path.getFileSystem().supportedFileAttributeViews();
+            if (views.contains("posix")) {
+                return PosixFilePermissions.fromString("rwx------")
+                        .containsAll(Files.getPosixFilePermissions(path, LinkOption.NOFOLLOW_LINKS));
+            }
+            if (!views.contains("acl")) {
+                return true;
+            }
+            UserPrincipal owner = Files.getOwner(path, LinkOption.NOFOLLOW_LINKS);
+            return Files.getFileAttributeView(path, AclFileAttributeView.class, LinkOption.NOFOLLOW_LINKS).getAcl()
+                    .stream().allMatch(entry -> owner.equals(entry.principal()));
+        } catch (IOException e) {
+            throw new PlatformKeyException("Cannot read the permissions of '" + path + "'", e);
+        }
+    }
+
+    /**
      * Writes the blob to a temporary file, forces it to disk and renames it, so a crash or power loss never leaves a
      * partial blob.
      */
-    static void write(Path directory, String name, byte[] blob) throws PlatformKeyException {
+    public static void write(Path directory, String name, byte[] blob) throws PlatformKeyException {
         Set<String> views = FileSystems.getDefault().supportedFileAttributeViews();
         boolean posix = views.contains("posix");
         boolean acl = !posix && views.contains("acl");
