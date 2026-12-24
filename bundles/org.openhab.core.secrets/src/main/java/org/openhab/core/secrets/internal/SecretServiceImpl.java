@@ -65,10 +65,13 @@ import org.slf4j.LoggerFactory;
 @ConfigurableService(category = "system", label = "Secrets", description_uri = SecretServiceImpl.CONFIG_URI)
 public class SecretServiceImpl implements SecretService, ConfigOptionProvider {
 
-    static final String CONFIGURATION_PID = "org.openhab.secrets";
+    public static final String CONFIGURATION_PID = "org.openhab.secrets";
     static final String CONFIG_URI = "system:secrets";
     static final String CONFIG_DEFAULT_PROVIDER = "defaultProvider";
     static final String CONFIG_DEFAULT_ENCRYPTION_PROVIDER = "defaultEncryptionProvider";
+
+    static final String CONFIG_PASSWORD_ENCRYPTION = "passwordEncryption";
+    static final String BUILT_IN_PROVIDER = "local";
 
     static final String SECRET_NAMESPACE = "SECRET";
     static final String ENCRYPTED_NAMESPACE = "ENCRYPTED";
@@ -84,6 +87,7 @@ public class SecretServiceImpl implements SecretService, ConfigOptionProvider {
 
     private volatile @Nullable String configuredDefaultProvider;
     private volatile @Nullable String configuredDefaultEncryptionProvider;
+    private volatile @Nullable String passwordEncryption;
 
     @Activate
     protected void activate(@Nullable Map<String, Object> config) {
@@ -93,6 +97,7 @@ public class SecretServiceImpl implements SecretService, ConfigOptionProvider {
     @Modified
     protected void modified(@Nullable Map<String, Object> config) {
         configuredDefaultEncryptionProvider = setting(config, CONFIG_DEFAULT_ENCRYPTION_PROVIDER);
+        passwordEncryption = setting(config, CONFIG_PASSWORD_ENCRYPTION);
         String configured = setting(config, CONFIG_DEFAULT_PROVIDER);
         String previous = configuredDefaultProvider;
         configuredDefaultProvider = configured;
@@ -188,7 +193,25 @@ public class SecretServiceImpl implements SecretService, ConfigOptionProvider {
 
     @Override
     public Optional<String> getDefaultEncryptionProviderId() {
-        return defaultId(configuredDefaultEncryptionProvider, encryptionProviders.getActive().keySet());
+        String configured = configuredDefaultEncryptionProvider;
+        if (configured != null) {
+            return Optional.of(configured);
+        }
+        return encryptionProviders.get(BUILT_IN_PROVIDER) == null ? Optional.empty() : Optional.of(BUILT_IN_PROVIDER);
+    }
+
+    @Override
+    public Optional<Boolean> isPasswordEncryptionEnabled() {
+        String choice = passwordEncryption;
+        if (choice == null) {
+            return Optional.empty();
+        }
+        // "on" and "off" are booleans for some editors of configuration files
+        return switch (choice.toLowerCase(Locale.ROOT)) {
+            case "on", "true" -> Optional.of(true);
+            case "off", "false" -> Optional.of(false);
+            default -> Optional.empty();
+        };
     }
 
     private static Optional<String> defaultId(@Nullable String configured, Set<String> ids) {

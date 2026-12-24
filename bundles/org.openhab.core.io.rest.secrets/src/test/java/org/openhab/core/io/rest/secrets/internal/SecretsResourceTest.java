@@ -94,13 +94,15 @@ public class SecretsResourceTest {
         when(secretService.getDefaultSecretProviderId()).thenReturn(Optional.of("openbao"));
         when(secretService.getEncryptionProviderIds()).thenReturn(Set.of("openbao", "local"));
         when(secretService.getDefaultEncryptionProviderId()).thenReturn(Optional.of("local"));
+        when(secretService.isPasswordEncryptionEnabled()).thenReturn(Optional.of(true));
         when(storage.getBackendId()).thenReturn("software");
         resource.platformSecureStorage = storage;
         when(httpRequest.isSecure()).thenReturn(true);
         addKeyManager();
 
-        assertEquals(new SecretsStatusDTO(List.of("openbao"), "openbao", List.of("local", "openbao"), "local",
-                "software", List.of(new EncryptionKeyDTO("local", "b5cf0504", true, true, null, null, true, false)),
+        assertEquals(new SecretsStatusDTO(List.of("openbao"), "openbao", List.of("local", "openbao"), "local", true,
+                "software",
+                List.of(new EncryptionKeyDTO("local", "b5cf0504", true, true, null, null, true, false, "file", "w")),
                 true, 8443), resource.getStatus(httpRequest).getEntity());
     }
 
@@ -109,8 +111,9 @@ public class SecretsResourceTest {
         when(httpRequest.getRemoteAddr()).thenReturn("192.0.2.7");
         when(secretService.getDefaultSecretProviderId()).thenReturn(Optional.empty());
         when(secretService.getDefaultEncryptionProviderId()).thenReturn(Optional.empty());
+        when(secretService.isPasswordEncryptionEnabled()).thenReturn(Optional.empty());
 
-        assertEquals(new SecretsStatusDTO(List.of(), null, List.of(), null, null, List.of(), false, 8443),
+        assertEquals(new SecretsStatusDTO(List.of(), null, List.of(), null, null, null, List.of(), false, 8443),
                 resource.getStatus(httpRequest).getEntity());
     }
 
@@ -169,7 +172,7 @@ public class SecretsResourceTest {
     private void addKeyManager() {
         lenient().when(keyManager.getProviderId()).thenReturn("local");
         lenient().when(keyManager.getKeyState())
-                .thenReturn(new EncryptionKeyState("b5cf0504", true, true, null, null, true, false));
+                .thenReturn(new EncryptionKeyState("b5cf0504", true, true, null, null, true, false, "file", "w"));
         resource.addEncryptionKeyManager(keyManager);
     }
 
@@ -310,7 +313,7 @@ public class SecretsResourceTest {
         Response response = resource.createKey(securityContext, "local");
 
         assertEquals(200, response.getStatus());
-        assertEquals(new EncryptionKeyDTO("local", "b5cf0504", true, true, null, null, true, false),
+        assertEquals(new EncryptionKeyDTO("local", "b5cf0504", true, true, null, null, true, false, "file", "w"),
                 response.getEntity());
         verify(keyManager).createKey();
         verify(userRegistry, never()).authenticate(any());

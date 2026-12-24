@@ -24,6 +24,7 @@ import org.eclipse.jdt.annotation.Nullable;
  * @param defaultSecretProvider the id of the provider for references without a provider id, or <code>null</code>
  * @param encryptionProviders the ids of the providers that encrypt values
  * @param defaultEncryptionProvider the id of the provider that encrypts new values, or <code>null</code>
+ * @param passwordEncryption whether the Main UI encrypts new passwords, or <code>null</code> if the user did not decide
  * @param platformBackend the id of the backend that seals the credentials of secrets add-ons, or <code>null</code> if
  *            no backend is available
  * @param encryptionKeys the state of the keys of the encryption providers
@@ -35,6 +36,7 @@ import org.eclipse.jdt.annotation.Nullable;
  */
 @NonNullByDefault
 public record SecretsStatusDTO(List<String> secretProviders, @Nullable String defaultSecretProvider,
-        List<String> encryptionProviders, @Nullable String defaultEncryptionProvider, @Nullable String platformBackend,
-        List<EncryptionKeyDTO> encryptionKeys, boolean privateConnection, @Nullable Integer httpsPort) {
+        List<String> encryptionProviders, @Nullable String defaultEncryptionProvider,
+        @Nullable Boolean passwordEncryption, @Nullable String platformBackend, List<EncryptionKeyDTO> encryptionKeys,
+        boolean privateConnection, @Nullable Integer httpsPort) {
 }
