@@ -158,6 +158,13 @@ public class LocalKeyStore {
     }
 
     /**
+     * @return <code>true</code> if the hardware protects the key, but there is no platform storage at the moment
+     */
+    synchronized boolean isWaitingForHardware() {
+        return passwords.getStorage() == null && getStoredSource() == MasterPasswordSource.HARDWARE;
+    }
+
+    /**
      * @return the source that the key should have
      */
     private MasterPasswordSource getTargetSource() {

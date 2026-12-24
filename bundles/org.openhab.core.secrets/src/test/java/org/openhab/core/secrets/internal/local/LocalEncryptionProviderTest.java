@@ -23,6 +23,7 @@ import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 import org.openhab.core.secrets.DecryptionException;
 import org.openhab.core.secrets.SecretProviderException;
+import org.openhab.core.test.java.JavaTest;
 
 /**
  * Tests {@link LocalEncryptionProvider}.
@@ -30,7 +31,7 @@ import org.openhab.core.secrets.SecretProviderException;
  * @author Christopher Smith - Initial contribution
  */
 @NonNullByDefault
-class LocalEncryptionProviderTest {
+class LocalEncryptionProviderTest extends JavaTest {
 
     private static final String CONTEXT = "hue:bridge:1/password";
 
@@ -93,5 +94,36 @@ class LocalEncryptionProviderTest {
         store.setRecoveryShown(key);
         assertTrue(store("host").isRecoveryShown(key));
         assertFalse(store.isRecoveryShown(LocalKey.random()));
+    }
+
+    @Test
+    void doesNotWarnWhileItWaitsForTheHardware() throws Exception {
+        storeKeyWithHardware(new MemoryStorage());
+        setupInterceptedLogger(LocalEncryptionProvider.class, LogLevel.INFO);
+
+        // the platform storage comes only after the start
+        provider("host");
+        assertNoLogMessage(LocalEncryptionProvider.class);
+    }
+
+    @Test
+    void warnsIfTheHardwareDoesNotOpenTheKey() throws Exception {
+        MemoryStorage storage = new MemoryStorage();
+        storeKeyWithHardware(storage);
+        storage.broken = true;
+        LocalKeyStore store = store("host");
+        store.setPlatformSecureStorage(storage);
+        setupInterceptedLogger(LocalEncryptionProvider.class, LogLevel.INFO);
+
+        new LocalEncryptionProvider(store);
+        assertLogMessage(LocalEncryptionProvider.class, LogLevel.WARN,
+                "Cannot open the key for encrypted passwords: the TPM does not open it");
+    }
+
+    private void storeKeyWithHardware(MemoryStorage storage) throws Exception {
+        LocalKeyStore store = new LocalKeyStore(folder.resolve("host"), name -> null,
+                Map.of(LocalKeyStore.CONFIG_SOURCE, "hardware"));
+        store.setPlatformSecureStorage(storage);
+        store.setRecoveryShown(store.loadOrCreate());
     }
 }
