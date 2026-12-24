@@ -53,7 +53,13 @@ public class LocalEncryptionProvider implements EncryptionProvider {
                             + " in the Main UI under Settings, Secrets, and keep it offline. Without it, the"
                             + " encrypted values are lost when this host fails."));
         } catch (PlatformKeyException e) {
-            logger.warn("Cannot open the key for encrypted passwords: {}", e.getMessage());
+            if (keyStore.isWaitingForHardware()) {
+                // the platform storage is often not there yet when openHAB starts, and this component starts again with
+                // it
+                logger.debug("The key for encrypted passwords waits for the hardware of this host");
+            } else {
+                logger.warn("Cannot open the key for encrypted passwords: {}", e.getMessage());
+            }
         }
     }
 
