@@ -16,6 +16,7 @@ import java.io.IOException;
 import java.nio.ByteBuffer;
 import java.nio.channels.FileChannel;
 import java.nio.channels.SeekableByteChannel;
+import java.nio.file.AccessDeniedException;
 import java.nio.file.FileSystems;
 import java.nio.file.Files;
 import java.nio.file.LinkOption;
@@ -179,9 +180,17 @@ public final class PlatformFiles {
                 // another owner, for example after a restore from a backup. For an elevated administrator, Windows
                 // makes the Administrators group the default owner.
                 UserPrincipal owner = Files.getOwner(temporary);
-                restrictToOwner(directory, owner);
                 restrictToOwner(temporary, owner);
-                restrictExistingFiles(directory, owner);
+                try {
+                    restrictToOwner(directory, owner);
+                    restrictExistingFiles(directory, owner);
+                } catch (AccessDeniedException e) {
+                    // An administrator restored the directory for the account of a service, which may write to it, but
+                    // not change its permissions. The new file is protected nevertheless.
+                    LoggerFactory.getLogger(PlatformFiles.class).warn(
+                            "Cannot restrict the access to {}, because it belongs to another account. To protect the files that are already in it, make the account that runs openHAB their owner.",
+                            directory);
+                }
             }
             try (FileChannel channel = FileChannel.open(temporary, StandardOpenOption.WRITE)) {
                 ByteBuffer buffer = ByteBuffer.wrap(blob);

@@ -14,6 +14,9 @@ package org.openhab.core.secrets.internal.local;
 
 import static org.junit.jupiter.api.Assertions.*;
 import static org.junit.jupiter.api.Assumptions.assumeTrue;
+import static org.mockito.ArgumentMatchers.*;
+import static org.mockito.Mockito.CALLS_REAL_METHODS;
+import static org.mockito.Mockito.mockStatic;
 
 import java.nio.file.FileSystems;
 import java.nio.file.Files;
@@ -27,7 +30,9 @@ import org.eclipse.jdt.annotation.NonNullByDefault;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
+import org.mockito.MockedStatic;
 import org.openhab.core.secrets.PlatformKeyException;
+import org.openhab.core.secrets.internal.platform.PlatformFiles;
 
 /**
  * Tests {@link LocalKeyStore} with each source of the master password.
@@ -103,6 +108,20 @@ class LocalKeyStoreTest {
         Files.setPosixFilePermissions(generated(), PosixFilePermissions.fromString("rw-r--r--"));
         assertTrue(start(Map.of()).load().isPresent());
         assertEquals("rw-------", PosixFilePermissions.toString(Files.getPosixFilePermissions(generated())));
+    }
+
+    @Test
+    void opensTheKeyIfItCannotRestrictTheFile() throws Exception {
+        assumeTrue(FileSystems.getDefault().supportedFileAttributeViews().contains("posix"));
+        LocalKey key = start(Map.of()).loadOrCreate();
+        Files.setPosixFilePermissions(generated(), PosixFilePermissions.fromString("rw-r--r--"));
+
+        // as on Windows, after an administrator restored a backup for a service account
+        try (MockedStatic<PlatformFiles> files = mockStatic(PlatformFiles.class, CALLS_REAL_METHODS)) {
+            files.when(() -> PlatformFiles.write(any(), eq(MasterPasswords.FILE_NAME), any()))
+                    .thenThrow(new PlatformKeyException("access denied"));
+            assertEquals(key.id(), start(Map.of()).load().orElseThrow().id());
+        }
     }
 
     @Test
