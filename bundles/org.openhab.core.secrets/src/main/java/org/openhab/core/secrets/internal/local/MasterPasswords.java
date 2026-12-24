@@ -186,7 +186,12 @@ class MasterPasswords {
             // for example after a copy from another host
             if (!PlatformFiles.isOwnerOnly(file)) {
                 logger.info("Other accounts could read the master password in {}, so openHAB restricts the file", file);
-                PlatformFiles.write(folder, FILE_NAME, content);
+                try {
+                    PlatformFiles.write(folder, FILE_NAME, content);
+                } catch (PlatformKeyException e) {
+                    // the password still works, and without it no Thing with an encrypted password starts
+                    logger.warn("Cannot restrict the master password file: {}", e.getMessage());
+                }
             }
             return Optional.of(decode(content, file.toString()));
         } finally {
