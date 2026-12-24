@@ -194,7 +194,7 @@ public class SecretsConsoleCommand extends AbstractConsoleCommandExtension {
         }
         if (state.writable() && (state.keyId() != null || state.problem() != null)) {
             console.println("A reset replaces the key of this host. It cannot be undone. Every existing"
-                    + " ${ENCRYPTED:local/...} value stops working, and you must encrypt each of them again. Only the"
+                    + " ${ENCRYPTED:openhab/...} value stops working, and you must encrypt each of them again. Only the"
                     + " recovery key of the old key can make the old values work again.");
             if (!RESET_WORD.equals(console.readLine("Type " + RESET_WORD + " to make a new key: ", null).trim())) {
                 console.println("Nothing was changed.");

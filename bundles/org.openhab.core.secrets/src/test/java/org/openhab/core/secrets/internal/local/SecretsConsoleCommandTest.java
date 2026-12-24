@@ -130,15 +130,15 @@ class SecretsConsoleCommandTest {
     @Test
     void encryptsAHiddenValueAndClearsIt() throws Exception {
         char[][] seen = new char[2][];
-        when(secretService.encrypt(eq("local"), any(), eq("hue:bridge:1/password"))).thenAnswer(invocation -> {
+        when(secretService.encrypt(eq("openhab"), any(), eq("hue:bridge:1/password"))).thenAnswer(invocation -> {
             seen[0] = invocation.getArgument(1);
             seen[1] = seen[0].clone();
-            return "${ENCRYPTED:local/abc}";
+            return "${ENCRYPTED:openhab/abc}";
         });
 
         ScriptedConsole console = run("encrypt hue:bridge:1 password", "correct-horse", "correct-horse");
 
-        assertEquals("${ENCRYPTED:local/abc}", console.lines.getFirst());
+        assertEquals("${ENCRYPTED:openhab/abc}", console.lines.getFirst());
         assertEquals("correct-horse", new String(seen[1]));
         assertArrayEquals(new char[13], seen[0]);
         assertEquals(Arrays.asList('*', '*'), console.masks);

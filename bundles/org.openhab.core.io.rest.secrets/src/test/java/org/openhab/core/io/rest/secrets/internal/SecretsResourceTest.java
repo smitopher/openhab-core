@@ -92,17 +92,17 @@ public class SecretsResourceTest {
     public void statusNamesTheProvidersAndTheBackend() {
         when(secretService.getSecretProviderIds()).thenReturn(Set.of("openbao"));
         when(secretService.getDefaultSecretProviderId()).thenReturn(Optional.of("openbao"));
-        when(secretService.getEncryptionProviderIds()).thenReturn(Set.of("openbao", "local"));
-        when(secretService.getDefaultEncryptionProviderId()).thenReturn(Optional.of("local"));
+        when(secretService.getEncryptionProviderIds()).thenReturn(Set.of("openbao", "openhab"));
+        when(secretService.getDefaultEncryptionProviderId()).thenReturn(Optional.of("openhab"));
         when(secretService.isPasswordEncryptionEnabled()).thenReturn(Optional.of(true));
         when(storage.getBackendId()).thenReturn("software");
         resource.platformSecureStorage = storage;
         when(httpRequest.isSecure()).thenReturn(true);
         addKeyManager();
 
-        assertEquals(new SecretsStatusDTO(List.of("openbao"), "openbao", List.of("local", "openbao"), "local", true,
+        assertEquals(new SecretsStatusDTO(List.of("openbao"), "openbao", List.of("openbao", "openhab"), "openhab", true,
                 "software",
-                List.of(new EncryptionKeyDTO("local", "b5cf0504", true, true, null, null, true, false, "file", "w")),
+                List.of(new EncryptionKeyDTO("openhab", "b5cf0504", true, true, null, null, true, false, "file", "w")),
                 true, 8443), resource.getStatus(httpRequest).getEntity());
     }
 
@@ -119,18 +119,18 @@ public class SecretsResourceTest {
 
     @Test
     public void encryptsForTheContextOfTheParameterAndClearsTheValue() throws SecretProviderException {
-        when(secretService.getEncryptionProviderIds()).thenReturn(Set.of("local"));
+        when(secretService.getEncryptionProviderIds()).thenReturn(Set.of("openhab"));
         char[][] seen = new char[2][];
-        when(secretService.encrypt(eq("local"), any(), eq("hue:bridge:1/password"))).thenAnswer(invocation -> {
+        when(secretService.encrypt(eq("openhab"), any(), eq("hue:bridge:1/password"))).thenAnswer(invocation -> {
             seen[0] = invocation.getArgument(1);
             seen[1] = seen[0].clone();
-            return "${ENCRYPTED:local/abc}";
+            return "${ENCRYPTED:openhab/abc}";
         });
 
-        Response response = resource.encrypt("local", REQUEST);
+        Response response = resource.encrypt("openhab", REQUEST);
 
         assertEquals(200, response.getStatus());
-        assertEquals(new EncryptedValueDTO("${ENCRYPTED:local/abc}"), response.getEntity());
+        assertEquals(new EncryptedValueDTO("${ENCRYPTED:openhab/abc}"), response.getEntity());
         assertEquals(VALUE, new String(seen[1]));
         assertArrayEquals(new char[VALUE.length()], seen[0]);
     }
@@ -139,29 +139,29 @@ public class SecretsResourceTest {
     @CsvSource({ ",password,x", "a:b:c,,x", "a:b:c,password,", "' ',password,x", "a:b:c,' ',x", "a:b:c,password,''" })
     public void refusesAnIncompleteRequest(@Nullable String uid, @Nullable String parameter, @Nullable String value)
             throws SecretProviderException {
-        assertEquals(400, resource.encrypt("local", new EncryptRequestDTO(uid, parameter, value)).getStatus());
+        assertEquals(400, resource.encrypt("openhab", new EncryptRequestDTO(uid, parameter, value)).getStatus());
         verify(secretService, never()).encrypt(any(), any(), any());
     }
 
     @Test
     public void refusesAMissingBody() {
-        assertEquals(400, resource.encrypt("local", null).getStatus());
+        assertEquals(400, resource.encrypt("openhab", null).getStatus());
     }
 
     @Test
     public void reportsAnUnknownProvider() throws SecretProviderException {
         when(secretService.getEncryptionProviderIds()).thenReturn(Set.of("openbao"));
 
-        assertEquals(404, resource.encrypt("local", REQUEST).getStatus());
+        assertEquals(404, resource.encrypt("openhab", REQUEST).getStatus());
         verify(secretService, never()).encrypt(any(), any(), any());
     }
 
     @Test
     public void reportsAProviderThatIsNotAvailable() throws SecretProviderException {
-        when(secretService.getEncryptionProviderIds()).thenReturn(Set.of("local"));
+        when(secretService.getEncryptionProviderIds()).thenReturn(Set.of("openhab"));
         when(secretService.encrypt(any(), any(), any())).thenThrow(new SecretProviderException("no key"));
 
-        assertEquals(503, resource.encrypt("local", REQUEST).getStatus());
+        assertEquals(503, resource.encrypt("openhab", REQUEST).getStatus());
     }
 
     @Test
@@ -170,7 +170,7 @@ public class SecretsResourceTest {
     }
 
     private void addKeyManager() {
-        lenient().when(keyManager.getProviderId()).thenReturn("local");
+        lenient().when(keyManager.getProviderId()).thenReturn("openhab");
         lenient().when(keyManager.getKeyState())
                 .thenReturn(new EncryptionKeyState("b5cf0504", true, true, null, null, true, false, "file", "w"));
         resource.addEncryptionKeyManager(keyManager);
@@ -203,7 +203,7 @@ public class SecretsResourceTest {
         char[] recoveryKey = "ABCD-EFGH".toCharArray();
         when(keyManager.takeRecoveryKey()).thenReturn(recoveryKey);
 
-        Response response = resource.takeRecoveryKey(httpRequest, securityContext, "local",
+        Response response = resource.takeRecoveryKey(httpRequest, securityContext, "openhab",
                 request("admin-password", null, null));
 
         assertEquals(200, response.getStatus());
@@ -220,28 +220,28 @@ public class SecretsResourceTest {
                 .restoreKey(any(), anyBoolean());
 
         assertEquals(200,
-                resource.restoreKey(httpRequest, securityContext, "local", request("admin-password", "ABCD", null))
+                resource.restoreKey(httpRequest, securityContext, "openhab", request("admin-password", "ABCD", null))
                         .getStatus());
         verify(keyManager).restoreKey(any(), eq(false));
         assertEquals(200,
-                resource.restoreKey(httpRequest, securityContext, "local", request("admin-password", "ABCD", true))
+                resource.restoreKey(httpRequest, securityContext, "openhab", request("admin-password", "ABCD", true))
                         .getStatus());
         verify(keyManager).restoreKey(any(), eq(true));
         assertEquals(List.of("ABCD", "ABCD"), seen);
 
         assertEquals(200, resource
-                .resetKey(httpRequest, securityContext, "local", request("admin-password", null, null)).getStatus());
+                .resetKey(httpRequest, securityContext, "openhab", request("admin-password", null, null)).getStatus());
         verify(keyManager).resetKey();
     }
 
     @Test
     public void keyActionsNeedThePassword() throws Exception {
         logIn();
-        assertEquals(403, resource.takeRecoveryKey(httpRequest, securityContext, "local", request("wrong", null, null))
-                .getStatus());
+        assertEquals(403, resource
+                .takeRecoveryKey(httpRequest, securityContext, "openhab", request("wrong", null, null)).getStatus());
         // the right password must wait after a wrong one, so that nobody can guess fast
         assertEquals(429, resource
-                .resetKey(httpRequest, securityContext, "local", request("admin-password", null, null)).getStatus());
+                .resetKey(httpRequest, securityContext, "openhab", request("admin-password", null, null)).getStatus());
         verify(keyManager, never()).takeRecoveryKey();
         verify(keyManager, never()).resetKey();
     }
@@ -249,12 +249,12 @@ public class SecretsResourceTest {
     @Test
     public void keyActionsRefuseAMissingPasswordAndAMissingUser() throws Exception {
         logIn();
-        assertEquals(403, resource.resetKey(httpRequest, securityContext, "local", null).getStatus());
+        assertEquals(403, resource.resetKey(httpRequest, securityContext, "openhab", null).getStatus());
         resource = new SecretsResource(secretService, new UserConfirmation(userRegistry), -1);
         addKeyManager();
         when(securityContext.getUserPrincipal()).thenReturn(null);
         assertEquals(403, resource
-                .resetKey(httpRequest, securityContext, "local", request("admin-password", null, null)).getStatus());
+                .resetKey(httpRequest, securityContext, "openhab", request("admin-password", null, null)).getStatus());
         verify(keyManager, never()).resetKey();
     }
 
@@ -263,7 +263,7 @@ public class SecretsResourceTest {
         logIn();
         when(httpRequest.getRemoteAddr()).thenReturn("192.0.2.7");
         assertEquals(403,
-                resource.takeRecoveryKey(httpRequest, securityContext, "local", request("admin-password", null, null))
+                resource.takeRecoveryKey(httpRequest, securityContext, "openhab", request("admin-password", null, null))
                         .getStatus());
         verify(userRegistry, never()).authenticate(any());
         verify(keyManager, never()).takeRecoveryKey();
@@ -289,7 +289,7 @@ public class SecretsResourceTest {
         logIn();
         doThrow(new EncryptionKeyException(reason, "why")).when(keyManager).restoreKey(any(), anyBoolean());
         assertEquals(status,
-                resource.restoreKey(httpRequest, securityContext, "local", request("admin-password", "ABCD", null))
+                resource.restoreKey(httpRequest, securityContext, "openhab", request("admin-password", "ABCD", null))
                         .getStatus());
     }
 
@@ -299,10 +299,10 @@ public class SecretsResourceTest {
         assertEquals(404, resource
                 .resetKey(httpRequest, securityContext, "openbao", request("admin-password", null, null)).getStatus());
         assertEquals(400, resource
-                .restoreKey(httpRequest, securityContext, "local", request("admin-password", " ", null)).getStatus());
+                .restoreKey(httpRequest, securityContext, "openhab", request("admin-password", " ", null)).getStatus());
         resource.removeEncryptionKeyManager(keyManager);
         assertEquals(404, resource
-                .resetKey(httpRequest, securityContext, "local", request("admin-password", null, null)).getStatus());
+                .resetKey(httpRequest, securityContext, "openhab", request("admin-password", null, null)).getStatus());
     }
 
     @Test
@@ -310,10 +310,10 @@ public class SecretsResourceTest {
         logIn();
         lenient().when(httpRequest.getRemoteAddr()).thenReturn("192.0.2.7");
 
-        Response response = resource.createKey(securityContext, "local");
+        Response response = resource.createKey(securityContext, "openhab");
 
         assertEquals(200, response.getStatus());
-        assertEquals(new EncryptionKeyDTO("local", "b5cf0504", true, true, null, null, true, false, "file", "w"),
+        assertEquals(new EncryptionKeyDTO("openhab", "b5cf0504", true, true, null, null, true, false, "file", "w"),
                 response.getEntity());
         verify(keyManager).createKey();
         verify(userRegistry, never()).authenticate(any());
@@ -324,7 +324,7 @@ public class SecretsResourceTest {
     public void reportsWhyItCreatedNoKey(EncryptionKeyException.Reason reason, int status) throws Exception {
         logIn();
         doThrow(new EncryptionKeyException(reason, "why")).when(keyManager).createKey();
-        assertEquals(status, resource.createKey(securityContext, "local").getStatus());
+        assertEquals(status, resource.createKey(securityContext, "openhab").getStatus());
         assertEquals(404, resource.createKey(securityContext, "openbao").getStatus());
     }
 
