@@ -27,7 +27,7 @@ import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
 /**
- * Encrypts and decrypts <code>${ENCRYPTED:local/...}</code> values with the key of this host.
+ * Encrypts and decrypts <code>${ENCRYPTED:openhab/...}</code> values with the key of this host.
  * <p>
  * Core has this provider built in, so passwords can be encrypted on every host without an add-on.
  *
@@ -37,7 +37,7 @@ import org.slf4j.LoggerFactory;
 @Component(name = LocalEncryptionProvider.COMPONENT_NAME, service = EncryptionProvider.class, immediate = true)
 public class LocalEncryptionProvider implements EncryptionProvider {
 
-    static final String PROVIDER_ID = "local";
+    static final String PROVIDER_ID = "openhab";
     static final String COMPONENT_NAME = "org.openhab.core.secrets.local.provider";
 
     private final Logger logger = LoggerFactory.getLogger(LocalEncryptionProvider.class);

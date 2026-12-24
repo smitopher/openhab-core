@@ -17,7 +17,7 @@ import org.eclipse.jdt.annotation.NonNullByDefault;
 /**
  * An encrypted value.
  *
- * @param reference the complete reference for the configuration, for example <code>${ENCRYPTED:local/v1:AbC}</code>
+ * @param reference the complete reference for the configuration, for example <code>${ENCRYPTED:openhab/v1:AbC}</code>
  *
  * @author Christopher Smith - Initial contribution
  */

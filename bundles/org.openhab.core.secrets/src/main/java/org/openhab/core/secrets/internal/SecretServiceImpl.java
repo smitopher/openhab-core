@@ -71,7 +71,7 @@ public class SecretServiceImpl implements SecretService, ConfigOptionProvider {
     static final String CONFIG_DEFAULT_ENCRYPTION_PROVIDER = "defaultEncryptionProvider";
 
     static final String CONFIG_PASSWORD_ENCRYPTION = "passwordEncryption";
-    static final String BUILT_IN_PROVIDER = "local";
+    static final String BUILT_IN_PROVIDER = "openhab";
 
     static final String SECRET_NAMESPACE = "SECRET";
     static final String ENCRYPTED_NAMESPACE = "ENCRYPTED";

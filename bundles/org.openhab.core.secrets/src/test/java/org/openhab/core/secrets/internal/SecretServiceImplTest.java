@@ -406,8 +406,8 @@ public class SecretServiceImplTest {
         assertEquals(Optional.empty(), secretService.getDefaultEncryptionProviderId());
         add(new ReversingEncryptionProvider("openbao"));
         assertEquals(Optional.empty(), secretService.getDefaultEncryptionProviderId());
-        add(new ReversingEncryptionProvider("local"));
-        assertEquals(Optional.of("local"), secretService.getDefaultEncryptionProviderId());
+        add(new ReversingEncryptionProvider("openhab"));
+        assertEquals(Optional.of("openhab"), secretService.getDefaultEncryptionProviderId());
 
         notifications.clear();
         secretService.modified(Map.of(SecretServiceImpl.CONFIG_DEFAULT_ENCRYPTION_PROVIDER, " openbao "));
@@ -421,7 +421,7 @@ public class SecretServiceImplTest {
                 URI.create(SecretServiceImpl.CONFIG_URI), SecretServiceImpl.CONFIG_DEFAULT_ENCRYPTION_PROVIDER, null,
                 null);
         assertNotNull(options);
-        assertEquals(List.of("local", "openbao"), options.stream().map(ParameterOption::getValue).toList());
+        assertEquals(List.of("openbao", "openhab"), options.stream().map(ParameterOption::getValue).toList());
     }
 
     @Test

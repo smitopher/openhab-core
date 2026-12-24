@@ -76,7 +76,7 @@ public class LocalKeyStore {
 
     @Activate
     public LocalKeyStore(Map<String, Object> config) {
-        this(Path.of(OpenHAB.getUserDataFolder(), "secrets", "local"), System::getenv, config);
+        this(Path.of(OpenHAB.getUserDataFolder(), "secrets", "openhab"), System::getenv, config);
     }
 
     LocalKeyStore(Path folder, Function<String, @Nullable String> environment, Map<String, Object> config) {

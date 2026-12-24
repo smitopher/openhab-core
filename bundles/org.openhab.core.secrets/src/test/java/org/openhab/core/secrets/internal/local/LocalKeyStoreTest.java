@@ -52,7 +52,7 @@ class LocalKeyStoreTest {
 
     @BeforeEach
     void setUp() throws Exception {
-        folder = temp.resolve("local");
+        folder = temp.resolve("openhab");
         userFile = Files.writeString(temp.resolve("secret"), PASSWORD + "\n");
         environment.put(MasterPasswords.VARIABLE, PASSWORD);
     }

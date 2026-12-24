@@ -122,7 +122,7 @@ public class SecretServiceOSGiTest extends JavaOSGiTest {
                 return new StringBuilder(ciphertext.substring(0, separator)).reverse().toString().toCharArray();
             }
         }, EncryptionProvider.class.getName());
-        waitForAssert(() -> assertEquals(Set.of("local", "vault"), secretService.getEncryptionProviderIds()));
+        waitForAssert(() -> assertEquals(Set.of("openhab", "vault"), secretService.getEncryptionProviderIds()));
 
         String reference = secretService.encrypt("vault", "s3cr3t".toCharArray(), TARGET + "/password");
 
@@ -131,20 +131,20 @@ public class SecretServiceOSGiTest extends JavaOSGiTest {
         assertEquals(Reason.DECRYPTION_FAILED, failure(new Configuration(Map.of("token", reference))));
 
         // the provider of an add-on works next to the built-in one, and takes nothing over by itself
-        assertEquals(Optional.of("local"), secretService.getDefaultEncryptionProviderId());
+        assertEquals(Optional.of("openhab"), secretService.getDefaultEncryptionProviderId());
         encryptWithoutAnAddOn();
 
         unregisterService(EncryptionProvider.class.getName());
-        waitForAssert(() -> assertEquals(Set.of("local"), secretService.getEncryptionProviderIds()));
+        waitForAssert(() -> assertEquals(Set.of("openhab"), secretService.getEncryptionProviderIds()));
         assertEquals(Reason.UNKNOWN_PROVIDER, failure(new Configuration(Map.of("password", reference))));
         encryptWithoutAnAddOn();
     }
 
     @Test
     public void encryptWithoutAnAddOn() throws SecretProviderException {
-        waitForAssert(() -> assertEquals(Optional.of("local"), secretService.getDefaultEncryptionProviderId()));
+        waitForAssert(() -> assertEquals(Optional.of("openhab"), secretService.getDefaultEncryptionProviderId()));
 
-        String reference = secretService.encrypt("local", "s3cr3t".toCharArray(), TARGET + "/password");
+        String reference = secretService.encrypt("openhab", "s3cr3t".toCharArray(), TARGET + "/password");
 
         assertEquals("s3cr3t", configurationResolver.resolve(new Configuration(Map.of("password", reference)), TARGET)
                 .get("password"));
@@ -155,7 +155,7 @@ public class SecretServiceOSGiTest extends JavaOSGiTest {
     public void newKeyResolvesReferencesAgain() throws Exception {
         EncryptionKeyManager keyManager = getService(EncryptionKeyManager.class);
         assertNotNull(keyManager);
-        secretService.encrypt("local", "s3cr3t".toCharArray(), TARGET + "/password");
+        secretService.encrypt("openhab", "s3cr3t".toCharArray(), TARGET + "/password");
         String before = keyManager.getKeyState().keyId();
         notifications.clear();
 
