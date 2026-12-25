@@ -72,14 +72,13 @@ final class SoftwareMigration {
      * move.
      *
      * @param sealedDirectory the directory of the sealed values
-     * @param softwareKeyDirectory the directory of the software key file
+     * @param softwareKeyDirectory the directory of the software key
      * @param target the hardware backend, not connected yet
      */
     static Result run(Path sealedDirectory, Path softwareKeyDirectory, PlatformBackend target) {
-        Path keyFile = softwareKeyDirectory.resolve(SoftwareBackend.KEY_FILE_NAME);
         Path movedDirectory = sealedDirectory.resolveSibling(sealedDirectory.getFileName() + MOVED_SUFFIX);
         try {
-            if (!Files.exists(keyFile, LinkOption.NOFOLLOW_LINKS)) {
+            if (!SoftwareBackend.hasKey(softwareKeyDirectory)) {
                 // A crash after step 4 deleted the key leaves values that nothing can open
                 deleteTree(movedDirectory);
                 return new Result(0, null);

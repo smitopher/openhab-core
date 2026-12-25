@@ -86,6 +86,24 @@ public class SoftwareMigrationTest {
     }
 
     @Test
+    public void movesTheValuesOfAKeyInTheOldFormat() throws PlatformKeyException, IOException {
+        storeWithSoftware(FIRST);
+        Path keyFile = softwareDirectory().resolve(SoftwareBackend.KEY_FILE_NAME);
+        Path passwordFile = softwareDirectory().resolve(SoftwareBackend.PASSWORD_FILE_NAME);
+        Files.write(softwareDirectory().resolve(SoftwareBackend.OLD_KEY_FILE_NAME),
+                new KeyStoreFile(Files.readAllBytes(keyFile)).open(Files.readString(passwordFile).toCharArray()));
+        Files.delete(keyFile);
+        Files.delete(passwordFile);
+        SecureEnclaveBackend hardware = hardware();
+
+        SoftwareMigration.Result result = SoftwareMigration.run(sealedDirectory(), softwareDirectory(), hardware);
+
+        assertNull(result.failure());
+        assertEquals("value of " + FIRST, load(hardware, FIRST));
+        assertFalse(Files.exists(softwareDirectory()));
+    }
+
+    @Test
     public void finishesAMoveThatACrashInterrupted() throws PlatformKeyException, IOException {
         storeWithSoftware(FIRST, SECOND);
         Files.move(sealedDirectory(), movedDirectory());

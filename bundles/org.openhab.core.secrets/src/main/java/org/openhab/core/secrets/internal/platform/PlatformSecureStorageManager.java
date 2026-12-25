@@ -182,7 +182,7 @@ public class PlatformSecureStorageManager {
                 if (backend != null) {
                     boolean recorded = recordedId != null;
                     // also with a recorded backend: a software backend chosen later can leave a key behind
-                    if (Files.exists(softwareKeyFile(), LinkOption.NOFOLLOW_LINKS)) {
+                    if (SoftwareBackend.hasKey(sealedDirectory.resolveSibling(SoftwareBackend.ID))) {
                         if (!moveSoftwareValues(backend)) {
                             return;
                         }
@@ -213,10 +213,6 @@ public class PlatformSecureStorageManager {
 
     private static void recordBackend(Path detectedFile, String backendId) throws PlatformKeyException {
         PlatformFiles.write(detectedFile.getParent(), DETECTED_FILE, backendId.getBytes(StandardCharsets.US_ASCII));
-    }
-
-    private Path softwareKeyFile() {
-        return sealedDirectory.resolveSibling(SoftwareBackend.ID).resolve(SoftwareBackend.KEY_FILE_NAME);
     }
 
     /**

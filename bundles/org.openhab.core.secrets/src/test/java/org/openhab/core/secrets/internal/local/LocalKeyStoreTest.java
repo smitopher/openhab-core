@@ -267,6 +267,10 @@ class LocalKeyStoreTest {
         assertTrue(problem(start(settings("file"))).contains("too large"));
         Files.write(userFile, new byte[] { (byte) 0xff, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12 });
         assertTrue(problem(start(settings("file"))).contains("UTF-8"));
+        Files.writeString(userFile, "correct-hörse-battery");
+        message = problem(start(settings("file")));
+        assertTrue(message.contains("English letters"), message);
+        assertFalse(message.contains("battery"), message);
         Files.delete(userFile);
         assertTrue(problem(start(settings("file"))).contains("Cannot read"));
         assertTrue(problem(start(Map.of("masterPasswordSource", "file", "masterPasswordFile", "secret")))

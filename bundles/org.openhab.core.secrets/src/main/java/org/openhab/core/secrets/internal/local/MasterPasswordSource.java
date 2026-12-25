@@ -16,7 +16,6 @@ import java.util.Locale;
 
 import org.eclipse.jdt.annotation.NonNullByDefault;
 import org.eclipse.jdt.annotation.Nullable;
-import org.openhab.core.secrets.PlatformKeyException;
 
 /**
  * Where the master password comes from.
@@ -26,40 +25,19 @@ import org.openhab.core.secrets.PlatformKeyException;
 @NonNullByDefault
 enum MasterPasswordSource {
     /** openHAB makes a random password and keeps it in a file that only its own account can read. */
-    GENERATED(1),
+    GENERATED,
     /** A file of the user, for example a Docker secret. */
-    FILE(2),
+    FILE,
     /** An environment variable. */
-    ENVIRONMENT(3),
+    ENVIRONMENT,
     /** The platform secure storage with a hardware backend. */
-    HARDWARE(4);
-
-    // The key file holds this number, so it must never change
-    private final byte code;
-
-    MasterPasswordSource(int code) {
-        this.code = (byte) code;
-    }
-
-    byte getCode() {
-        return code;
-    }
+    HARDWARE;
 
     /**
-     * @return the value of the setting
+     * @return the value of the setting. The alias in the keystore holds it too, so it must never change.
      */
     String getId() {
         return name().toLowerCase(Locale.ROOT);
-    }
-
-    static MasterPasswordSource ofCode(byte code) throws PlatformKeyException {
-        for (MasterPasswordSource source : values()) {
-            if (source.code == code) {
-                return source;
-            }
-        }
-        throw new PlatformKeyException(
-                "The key file needs a source for the master password that this version of openHAB" + " does not know");
     }
 
     /**

@@ -12,83 +12,51 @@
  */
 package org.openhab.core.secrets.internal.local;
 
-import java.nio.ByteBuffer;
-import java.nio.charset.StandardCharsets;
-import java.security.GeneralSecurityException;
-import java.security.SecureRandom;
 import java.util.Arrays;
-import java.util.HexFormat;
-
-import javax.crypto.AEADBadTagException;
-import javax.crypto.Cipher;
-import javax.crypto.SecretKeyFactory;
-import javax.crypto.spec.GCMParameterSpec;
-import javax.crypto.spec.PBEKeySpec;
-import javax.crypto.spec.SecretKeySpec;
+import java.util.regex.Matcher;
+import java.util.regex.Pattern;
 
 import org.eclipse.jdt.annotation.NonNullByDefault;
 import org.openhab.core.secrets.PlatformKeyException;
+import org.openhab.core.secrets.internal.platform.KeyStoreFile;
 
 /**
- * The content of the key file: a {@link LocalKey}, encrypted with a master password.
+ * A Java keystore with a {@link LocalKey}, encrypted with a master password.
  * <p>
- * The file is "OHLK", version 1, the source of the master password (1 byte), the id of the key (4 bytes), the
- * iterations of PBKDF2 with HMAC-SHA512 (4 bytes), the salt (16 bytes), the nonce (12 bytes), and the ciphertext with
- * its tag from AES-256-GCM (48 bytes). Everything before the ciphertext is its associated data, so a change in it makes
- * the file useless.
+ * The alias of the entry is <code>openhab-&lt;source of the master password&gt;-&lt;key id&gt;</code>, so both are
+ * known without the password. The key id also proves that the password opened the right key.
  *
  * @author Christopher Smith - Initial contribution
  */
 @NonNullByDefault
 final class KeyFile {
 
-    static final int SIZE = 90;
-    static final int ITERATIONS = 210_000;
-    // A damaged or changed file must not make openHAB calculate for minutes
-    private static final int MIN_ITERATIONS = 100_000;
-    private static final int MAX_ITERATIONS = 5_000_000;
-
-    private static final byte[] MAGIC = "OHLK".getBytes(StandardCharsets.US_ASCII);
-    private static final int VERSION = 1;
-    private static final int KEY_ID_LENGTH = 4;
-    private static final int SALT_LENGTH = 16;
-    private static final int NONCE_LENGTH = 12;
-    private static final int TAG_LENGTH = 16;
-    private static final int HEADER_LENGTH = SIZE - LocalKey.KEY_LENGTH - TAG_LENGTH;
-    private static final SecureRandom RANDOM = new SecureRandom();
+    private static final Pattern ALIAS_PATTERN = Pattern.compile("openhab-([a-z]+)-([0-9a-f]{8})");
 
     private final byte[] content;
+    private final KeyStoreFile keyStore;
     private final MasterPasswordSource source;
     private final String keyId;
-    private final int iterations;
-    private final byte[] salt = new byte[SALT_LENGTH];
-    private final byte[] nonce = new byte[NONCE_LENGTH];
 
     /**
-     * Reads the header. This does not need the master password.
+     * Reads the source and the key id. This does not need the master password.
      *
-     * @throws PlatformKeyException if the content is not a key file
+     * @throws PlatformKeyException if the content is not a keystore of the built-in encryption
      */
     KeyFile(byte[] content) throws PlatformKeyException {
-        if (content.length != SIZE || !Arrays.equals(MAGIC, 0, MAGIC.length, content, 0, MAGIC.length)) {
-            throw new PlatformKeyException("The key file is damaged");
-        }
         this.content = content.clone();
-        ByteBuffer buffer = ByteBuffer.wrap(content, MAGIC.length, content.length - MAGIC.length);
-        int version = Byte.toUnsignedInt(buffer.get());
-        if (version != VERSION) {
-            throw new PlatformKeyException("The key file has the unknown version " + version);
+        keyStore = new KeyStoreFile(content);
+        Matcher matcher = ALIAS_PATTERN.matcher(keyStore.getAlias());
+        if (!matcher.matches()) {
+            throw new PlatformKeyException("The keystore does not hold a key of the built-in encryption");
         }
-        source = MasterPasswordSource.ofCode(buffer.get());
-        byte[] id = new byte[KEY_ID_LENGTH];
-        buffer.get(id);
-        keyId = HexFormat.of().formatHex(id);
-        iterations = buffer.getInt();
-        if (iterations < MIN_ITERATIONS || iterations > MAX_ITERATIONS) {
-            throw new PlatformKeyException("The key file is damaged");
+        MasterPasswordSource source = MasterPasswordSource.ofId(matcher.group(1));
+        if (source == null) {
+            throw new PlatformKeyException(
+                    "The keystore needs a source for the master password that this version of openHAB does not know");
         }
-        buffer.get(salt);
-        buffer.get(nonce);
+        this.source = source;
+        keyId = matcher.group(2);
     }
 
     /**
@@ -96,23 +64,13 @@ final class KeyFile {
      */
     static KeyFile encrypt(LocalKey key, char[] masterPassword, MasterPasswordSource source)
             throws PlatformKeyException {
-        byte[] salt = new byte[SALT_LENGTH];
-        byte[] nonce = new byte[NONCE_LENGTH];
-        RANDOM.nextBytes(salt);
-        RANDOM.nextBytes(nonce);
-        byte[] content = new byte[SIZE];
-        ByteBuffer.wrap(content).put(MAGIC).put((byte) VERSION).put(source.getCode())
-                .put(HexFormat.of().parseHex(key.id())).putInt(ITERATIONS).put(salt).put(nonce);
         byte[] plaintext = key.toBytes();
         try {
-            cipher(Cipher.ENCRYPT_MODE, masterPassword, salt, ITERATIONS, nonce, content).doFinal(plaintext, 0,
-                    plaintext.length, content, HEADER_LENGTH);
-        } catch (GeneralSecurityException e) {
-            throw new PlatformKeyException("Cannot encrypt the key", e);
+            return new KeyFile(
+                    KeyStoreFile.create("openhab-" + source.getId() + "-" + key.id(), plaintext, masterPassword));
         } finally {
             Arrays.fill(plaintext, (byte) 0);
         }
-        return new KeyFile(content);
     }
 
     byte[] toBytes() {
@@ -131,41 +89,24 @@ final class KeyFile {
     }
 
     /**
-     * @throws PlatformKeyException if the master password is wrong or the file is damaged
+     * @throws PlatformKeyException if the master password is wrong or the keystore is damaged
      */
     LocalKey decrypt(char[] masterPassword) throws PlatformKeyException {
         byte[] plaintext = {};
         try {
-            plaintext = cipher(Cipher.DECRYPT_MODE, masterPassword, salt, iterations, nonce, content).doFinal(content,
-                    HEADER_LENGTH, SIZE - HEADER_LENGTH);
-            LocalKey key = new LocalKey(plaintext);
-            if (!key.id().equals(keyId)) {
-                throw new PlatformKeyException("The key file is damaged");
+            plaintext = keyStore.open(masterPassword);
+            if (plaintext.length == LocalKey.KEY_LENGTH) {
+                LocalKey key = new LocalKey(plaintext);
+                if (key.id().equals(keyId)) {
+                    return key;
+                }
             }
-            return key;
-        } catch (AEADBadTagException e) {
+            throw new PlatformKeyException("The keystore is damaged");
+        } catch (PlatformKeyException e) {
             throw new PlatformKeyException(
-                    "The master password does not open the key " + keyId + ", or the key file is damaged");
-        } catch (GeneralSecurityException e) {
-            throw new PlatformKeyException("Cannot decrypt the key " + keyId, e);
+                    "The master password does not open the key " + keyId + ", or the keystore is damaged", e);
         } finally {
             Arrays.fill(plaintext, (byte) 0);
-        }
-    }
-
-    private static Cipher cipher(int mode, char[] masterPassword, byte[] salt, int iterations, byte[] nonce,
-            byte[] content) throws GeneralSecurityException {
-        PBEKeySpec specification = new PBEKeySpec(masterPassword, salt, iterations, LocalKey.KEY_LENGTH * 8);
-        byte[] derived = {};
-        try {
-            derived = SecretKeyFactory.getInstance("PBKDF2WithHmacSHA512").generateSecret(specification).getEncoded();
-            Cipher cipher = Cipher.getInstance("AES/GCM/NoPadding");
-            cipher.init(mode, new SecretKeySpec(derived, "AES"), new GCMParameterSpec(TAG_LENGTH * 8, nonce));
-            cipher.updateAAD(content, 0, HEADER_LENGTH);
-            return cipher;
-        } finally {
-            specification.clearPassword();
-            Arrays.fill(derived, (byte) 0);
         }
     }
 }

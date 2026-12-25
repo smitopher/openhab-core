@@ -29,6 +29,7 @@ import org.openhab.core.OpenHAB;
 import org.openhab.core.secrets.PlatformKeyException;
 import org.openhab.core.secrets.PlatformSecureStorage;
 import org.openhab.core.secrets.internal.SecretServiceImpl;
+import org.openhab.core.secrets.internal.platform.KeyStoreFile;
 import org.openhab.core.secrets.internal.platform.PlatformFiles;
 import org.osgi.service.component.annotations.Activate;
 import org.osgi.service.component.annotations.Component;
@@ -40,7 +41,7 @@ import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
 /**
- * Keeps the key of the built-in encryption in the {@link KeyFile} in the user data, encrypted with a master password.
+ * Keeps the key of the built-in encryption in a Java keystore in the user data, encrypted with a master password.
  * <p>
  * The key file names the source of its master password. When the settings name another source, the store opens the key
  * with the old source and encrypts it for the new one. If the new source does not work, the key stays as it is.
@@ -55,7 +56,7 @@ public class LocalKeyStore {
 
     static final String CONFIG_SOURCE = "masterPasswordSource";
     static final String CONFIG_FILE = "masterPasswordFile";
-    static final String KEY_FILE = "key";
+    static final String KEY_FILE = KeyStoreFile.FILE_NAME;
     static final String SHOWN_FILE = "recovery-shown";
     static final String EXPOSED_FILE = "exposed";
     private static final int MAX_RECORD_SIZE = 64;
@@ -224,7 +225,7 @@ public class LocalKeyStore {
     private Optional<KeyFile> readKeyFile() throws PlatformKeyException {
         Path file = folder.resolve(KEY_FILE);
         return Files.exists(file, LinkOption.NOFOLLOW_LINKS)
-                ? Optional.of(new KeyFile(PlatformFiles.read(file, KeyFile.SIZE)))
+                ? Optional.of(new KeyFile(PlatformFiles.read(file, KeyStoreFile.MAX_SIZE)))
                 : Optional.empty();
     }
 
