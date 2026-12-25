@@ -219,6 +219,8 @@ public class SystemdCredsBackendTest {
         assertFalse(SystemdCredsBackend.canBeSetUp(root(service, tpm)));
         // the TPM of the container host
         assertFalse(SystemdCredsBackend.canBeSetUp(root(service, tpm, program, "run/systemd/container")));
+        assertFalse(SystemdCredsBackend.canBeSetUp(root(service, tpm, program, ".dockerenv")));
+        assertFalse(SystemdCredsBackend.canBeSetUp(root(service, tpm, program, "run/.containerenv")));
         // a container without systemd, a terminal and a service of a user
         assertFalse(SystemdCredsBackend.canBeSetUp(root("0::/\n", tpm, program)));
         assertFalse(
@@ -226,5 +228,17 @@ public class SystemdCredsBackendTest {
         assertFalse(SystemdCredsBackend.canBeSetUp(
                 root("0::/user.slice/user-1000.slice/user@1000.service/app.slice/openhab.service\n", tpm, program)));
         assertFalse(SystemdCredsBackend.canBeSetUp(tempDir));
+    }
+
+    @Test
+    public void aCredentialOfAnotherPurposeDoesNotCount() throws IOException {
+        Path loaded = Files.createDirectory(tempDir.resolve("loaded"));
+        Path sealed = Files.createDirectory(tempDir.resolve("sealed"));
+        assertFalse(SystemdCredsBackend.hasCredential(tempDir.resolve("missing"), sealed));
+        Files.writeString(loaded.resolve("tls-key"), "");
+        Files.writeString(sealed.resolve(NAME), "");
+        assertFalse(SystemdCredsBackend.hasCredential(loaded, sealed));
+        Files.writeString(loaded.resolve(NAME), "");
+        assertTrue(SystemdCredsBackend.hasCredential(loaded, sealed));
     }
 }

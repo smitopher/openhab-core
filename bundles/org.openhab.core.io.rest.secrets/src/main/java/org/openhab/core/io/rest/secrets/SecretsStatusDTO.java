@@ -27,6 +27,7 @@ import org.eclipse.jdt.annotation.Nullable;
  * @param passwordEncryption whether the Main UI encrypts new passwords, or <code>null</code> if the user did not decide
  * @param platformBackend the id of the backend that seals the credentials of secrets add-ons, or <code>null</code> if
  *            no backend is available
+ * @param hardware the hardware of this host that can protect keys, also if no backend uses it
  * @param encryptionKeys the state of the keys of the encryption providers
  * @param privateConnection <code>true</code> if this request came over HTTPS or from this host, so that the server
  *            accepts actions on a key
@@ -37,6 +38,6 @@ import org.eclipse.jdt.annotation.Nullable;
 @NonNullByDefault
 public record SecretsStatusDTO(List<String> secretProviders, @Nullable String defaultSecretProvider,
         List<String> encryptionProviders, @Nullable String defaultEncryptionProvider,
-        @Nullable Boolean passwordEncryption, @Nullable String platformBackend, List<EncryptionKeyDTO> encryptionKeys,
-        boolean privateConnection, @Nullable Integer httpsPort) {
+        @Nullable Boolean passwordEncryption, @Nullable String platformBackend, List<PlatformHardwareDTO> hardware,
+        List<EncryptionKeyDTO> encryptionKeys, boolean privateConnection, @Nullable Integer httpsPort) {
 }

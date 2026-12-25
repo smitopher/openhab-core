@@ -23,6 +23,7 @@ import java.util.HexFormat;
 import java.util.Optional;
 import java.util.Set;
 import java.util.regex.Pattern;
+import java.util.stream.Stream;
 
 import org.eclipse.jdt.annotation.NonNullByDefault;
 import org.eclipse.jdt.annotation.Nullable;
@@ -108,9 +109,9 @@ class SystemdCredsBackend implements PlatformBackend {
      * @param root the file system root, which tests replace
      */
     static boolean canBeSetUp(Path root) {
-        boolean tpm = Files.exists(root.resolve("dev/tpmrm0")) || Files.exists(root.resolve("sys/class/tpmrm/tpmrm0"))
-                && !Files.exists(root.resolve("run/systemd/container"));
-        if (!tpm || !Files.exists(root.resolve("usr/bin/systemd-creds"))) {
+        boolean usable = Files.exists(root.resolve("dev/tpmrm0"))
+                || hasTpm(root) && !HardwareDetector.isContainer(root);
+        if (!usable || !hasProgram(root)) {
             return false;
         }
         try {
@@ -119,6 +120,30 @@ class SystemdCredsBackend implements PlatformBackend {
         } catch (IOException e) {
             return false;
         }
+    }
+
+    /**
+     * @return <code>true</code> if the host has a TPM 2.0, also if openHAB runs in a container and cannot use it
+     */
+    static boolean hasTpm(Path root) {
+        return Files.exists(root.resolve("dev/tpmrm0")) || Files.exists(root.resolve("sys/class/tpmrm/tpmrm0"));
+    }
+
+    /**
+     * @return <code>true</code> if systemd gave openHAB a credential that root encrypted for it. The directory can also
+     *         hold credentials for other purposes.
+     */
+    static boolean hasCredential(Path credentialsDirectory, Path encryptedDirectory) {
+        try (Stream<Path> credentials = Files.list(credentialsDirectory)) {
+            return credentials
+                    .anyMatch(file -> Files.exists(encryptedDirectory.resolve(String.valueOf(file.getFileName()))));
+        } catch (IOException e) {
+            return false;
+        }
+    }
+
+    static boolean hasProgram(Path root) {
+        return Files.exists(root.resolve("usr/bin/systemd-creds"));
     }
 
     @Override
