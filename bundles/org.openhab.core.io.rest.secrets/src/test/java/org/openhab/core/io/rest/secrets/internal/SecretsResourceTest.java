@@ -39,12 +39,15 @@ import org.openhab.core.io.rest.secrets.EncryptRequestDTO;
 import org.openhab.core.io.rest.secrets.EncryptedValueDTO;
 import org.openhab.core.io.rest.secrets.EncryptionKeyDTO;
 import org.openhab.core.io.rest.secrets.EncryptionKeyRequestDTO;
+import org.openhab.core.io.rest.secrets.PlatformHardwareDTO;
 import org.openhab.core.io.rest.secrets.RecoveryKeyDTO;
 import org.openhab.core.io.rest.secrets.SecretStoreUserRequestDTO;
 import org.openhab.core.io.rest.secrets.SecretsStatusDTO;
 import org.openhab.core.secrets.EncryptionKeyException;
 import org.openhab.core.secrets.EncryptionKeyManager;
 import org.openhab.core.secrets.EncryptionKeyState;
+import org.openhab.core.secrets.PlatformHardware;
+import org.openhab.core.secrets.PlatformHardwareDetector;
 import org.openhab.core.secrets.PlatformSecureStorage;
 import org.openhab.core.secrets.SecretProviderException;
 import org.openhab.core.secrets.SecretService;
@@ -68,6 +71,7 @@ public class SecretsResourceTest {
     private static final EncryptRequestDTO REQUEST = new EncryptRequestDTO("hue:bridge:1", "password", VALUE);
 
     private @Mock @NonNullByDefault({}) SecretService secretService;
+    private @Mock @NonNullByDefault({}) PlatformHardwareDetector hardwareDetector;
     private @Mock @NonNullByDefault({}) PlatformSecureStorage storage;
     private @Mock @NonNullByDefault({}) UserRegistry userRegistry;
     private @Mock @NonNullByDefault({}) HttpServletRequest httpRequest;
@@ -78,7 +82,7 @@ public class SecretsResourceTest {
 
     @BeforeEach
     public void setUp() {
-        resource = new SecretsResource(secretService, new UserConfirmation(userRegistry), 8443);
+        resource = new SecretsResource(secretService, hardwareDetector, new UserConfirmation(userRegistry), 8443);
     }
 
     @Test
@@ -97,11 +101,17 @@ public class SecretsResourceTest {
         when(secretService.isPasswordEncryptionEnabled()).thenReturn(Optional.of(true));
         when(storage.getBackendId()).thenReturn("software");
         resource.platformSecureStorage = storage;
+        when(hardwareDetector.getHardware()).thenReturn(List.of(
+                new PlatformHardware(PlatformHardware.Type.SECURE_ENCLAVE, PlatformHardware.State.READY, null, null),
+                new PlatformHardware(PlatformHardware.Type.USB_TOKEN, PlatformHardware.State.NEEDS_SETUP, "YubiKey",
+                        PlatformHardware.Missing.CONTAINER_PCSCD)));
         when(httpRequest.isSecure()).thenReturn(true);
         addKeyManager();
 
         assertEquals(new SecretsStatusDTO(List.of("openbao"), "openbao", List.of("openbao", "openhab"), "openhab", true,
                 "software",
+                List.of(new PlatformHardwareDTO("secure-enclave", "ready", null, null),
+                        new PlatformHardwareDTO("usb-token", "needs-setup", "YubiKey", "container-pcscd")),
                 List.of(new EncryptionKeyDTO("openhab", "b5cf0504", true, true, null, null, true, false, "file", "w")),
                 true, 8443), resource.getStatus(httpRequest).getEntity());
     }
@@ -113,7 +123,8 @@ public class SecretsResourceTest {
         when(secretService.getDefaultEncryptionProviderId()).thenReturn(Optional.empty());
         when(secretService.isPasswordEncryptionEnabled()).thenReturn(Optional.empty());
 
-        assertEquals(new SecretsStatusDTO(List.of(), null, List.of(), null, null, null, List.of(), false, 8443),
+        assertEquals(
+                new SecretsStatusDTO(List.of(), null, List.of(), null, null, null, List.of(), List.of(), false, 8443),
                 resource.getStatus(httpRequest).getEntity());
     }
 
@@ -250,7 +261,7 @@ public class SecretsResourceTest {
     public void keyActionsRefuseAMissingPasswordAndAMissingUser() throws Exception {
         logIn();
         assertEquals(403, resource.resetKey(httpRequest, securityContext, "openhab", null).getStatus());
-        resource = new SecretsResource(secretService, new UserConfirmation(userRegistry), -1);
+        resource = new SecretsResource(secretService, hardwareDetector, new UserConfirmation(userRegistry), -1);
         addKeyManager();
         when(securityContext.getUserPrincipal()).thenReturn(null);
         assertEquals(403, resource

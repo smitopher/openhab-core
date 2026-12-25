@@ -28,6 +28,8 @@ import org.eclipse.jdt.annotation.NonNullByDefault;
 import org.eclipse.jdt.annotation.Nullable;
 import org.openhab.core.OpenHAB;
 import org.openhab.core.config.core.ConfigurableService;
+import org.openhab.core.secrets.PlatformHardware;
+import org.openhab.core.secrets.PlatformHardwareDetector;
 import org.openhab.core.secrets.PlatformKeyException;
 import org.openhab.core.secrets.PlatformSecureStorage;
 import org.osgi.framework.BundleContext;
@@ -55,10 +57,11 @@ import org.slf4j.LoggerFactory;
  * @author Christopher Smith - Initial contribution
  */
 @NonNullByDefault
-@Component(immediate = true, service = PlatformSecureStorageManager.class, configurationPid = PlatformSecureStorageManager.CONFIGURATION_PID, //
+@Component(immediate = true, service = { PlatformSecureStorageManager.class,
+        PlatformHardwareDetector.class }, configurationPid = PlatformSecureStorageManager.CONFIGURATION_PID, //
         property = Constants.SERVICE_PID + "=" + PlatformSecureStorageManager.CONFIGURATION_PID)
 @ConfigurableService(category = "system", label = "Secrets Platform Storage", description_uri = PlatformSecureStorageManager.CONFIG_URI)
-public class PlatformSecureStorageManager {
+public class PlatformSecureStorageManager implements PlatformHardwareDetector {
 
     static final String CONFIGURATION_PID = "org.openhab.secrets.platform";
     static final String CONFIG_URI = "system:secretsplatform";
@@ -90,6 +93,9 @@ public class PlatformSecureStorageManager {
     private final CngProvider.Opener cngOpener;
     private final SecureEnclaveProvider.Opener secureEnclaveOpener;
 
+    private final HardwareDetector hardwareDetector;
+
+    private volatile Map<String, Object> config = Map.of();
     // DS does not run activate, modified and deactivate at the same time
     private volatile @Nullable ServiceRegistration<PlatformSecureStorage> registration;
     private volatile @Nullable PlatformBackend activeBackend;
@@ -99,13 +105,14 @@ public class PlatformSecureStorageManager {
         this(bundleContext, config, System::getenv, Path.of(OpenHAB.getUserDataFolder(), "secrets", "platform"),
                 Pkcs11Token::open, () -> Pkcs11Pin.tpmCanSealPin(Path.of("/")),
                 () -> SystemdCredsBackend.canBeSetUp(Path.of("/")), CngBackend::openPlatformProvider,
-                SecureEnclaveBackend::openPlatformProvider);
+                SecureEnclaveBackend::openPlatformProvider, new HardwareDetector(Path.of("/"),
+                        String.valueOf(System.getProperty("os.name")), SmartCardReaders::list));
     }
 
     PlatformSecureStorageManager(BundleContext bundleContext, Map<String, Object> config,
             Function<String, @Nullable String> environment, Path sealedDirectory, Pkcs11Backend.TokenOpener tokenOpener,
             BooleanSupplier tpmCanSealPin, BooleanSupplier systemdCredsCanBeSetUp, CngProvider.Opener cngOpener,
-            SecureEnclaveProvider.Opener secureEnclaveOpener) {
+            SecureEnclaveProvider.Opener secureEnclaveOpener, HardwareDetector hardwareDetector) {
         this.bundleContext = bundleContext;
         this.environment = environment;
         this.sealedDirectory = sealedDirectory;
@@ -114,6 +121,7 @@ public class PlatformSecureStorageManager {
         this.systemdCredsCanBeSetUp = systemdCredsCanBeSetUp;
         this.cngOpener = cngOpener;
         this.secureEnclaveOpener = secureEnclaveOpener;
+        this.hardwareDetector = hardwareDetector;
         apply(config);
     }
 
@@ -127,7 +135,29 @@ public class PlatformSecureStorageManager {
         unregister();
     }
 
+    @Override
+    public List<PlatformHardware> getHardware() {
+        Map<String, Object> config = this.config;
+        PlatformBackend backend = activeBackend;
+        return hardwareDetector.detect(backend == null ? null : backend.getBackendId(),
+                stringValue(config.get(CONFIG_BACKEND)), hasCredential(config),
+                () -> probe(CngBackend.ID, config) == null, () -> probe(SecureEnclaveBackend.ID, config) == null);
+    }
+
+    private boolean hasCredential(Map<String, Object> config) {
+        String directory = environment.apply(SystemdCredsBackend.CREDENTIALS_DIRECTORY_VARIABLE);
+        // off Linux, there is no such directory and the path in the settings may be invalid
+        return directory != null && !directory.isBlank()
+                && SystemdCredsBackend.hasCredential(Path.of(directory), encryptedDirectory(config));
+    }
+
+    private static Path encryptedDirectory(Map<String, Object> config) {
+        String directory = stringValue(config.get(CONFIG_ENCRYPTED_DIRECTORY));
+        return directory != null ? Path.of(directory) : SystemdCredsBackend.DEFAULT_ENCRYPTED_DIRECTORY;
+    }
+
     private void apply(Map<String, Object> config) {
+        this.config = config;
         unregister();
         String backendId = stringValue(config.get(CONFIG_BACKEND));
         if (backendId == null || BACKEND_AUTO.equals(backendId)) {
@@ -310,11 +340,8 @@ public class PlatformSecureStorageManager {
     }
 
     private SystemdCredsBackend createSystemdCredsBackend(Map<String, Object> config, boolean canBeSetUp) {
-        String encryptedDirectory = stringValue(config.get(CONFIG_ENCRYPTED_DIRECTORY));
         return new SystemdCredsBackend(environment.apply(SystemdCredsBackend.CREDENTIALS_DIRECTORY_VARIABLE),
-                encryptedDirectory != null ? Path.of(encryptedDirectory)
-                        : SystemdCredsBackend.DEFAULT_ENCRYPTED_DIRECTORY,
-                canBeSetUp);
+                encryptedDirectory(config), canBeSetUp);
     }
 
     private void unregister() {

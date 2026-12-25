@@ -16,6 +16,7 @@ import java.security.Principal;
 import java.util.Arrays;
 import java.util.Comparator;
 import java.util.List;
+import java.util.Locale;
 import java.util.concurrent.CopyOnWriteArrayList;
 
 import org.eclipse.jdt.annotation.NonNullByDefault;
@@ -30,6 +31,7 @@ import org.openhab.core.io.rest.secrets.EncryptRequestDTO;
 import org.openhab.core.io.rest.secrets.EncryptedValueDTO;
 import org.openhab.core.io.rest.secrets.EncryptionKeyDTO;
 import org.openhab.core.io.rest.secrets.EncryptionKeyRequestDTO;
+import org.openhab.core.io.rest.secrets.PlatformHardwareDTO;
 import org.openhab.core.io.rest.secrets.RecoveryKeyDTO;
 import org.openhab.core.io.rest.secrets.SecretStoreUserRequestDTO;
 import org.openhab.core.io.rest.secrets.SecretsStatusDTO;
@@ -37,6 +39,8 @@ import org.openhab.core.net.HttpServiceUtil;
 import org.openhab.core.secrets.EncryptionKeyException;
 import org.openhab.core.secrets.EncryptionKeyManager;
 import org.openhab.core.secrets.EncryptionKeyState;
+import org.openhab.core.secrets.PlatformHardware;
+import org.openhab.core.secrets.PlatformHardwareDetector;
 import org.openhab.core.secrets.PlatformSecureStorage;
 import org.openhab.core.secrets.SecretProviderException;
 import org.openhab.core.secrets.SecretService;
@@ -101,6 +105,7 @@ public class SecretsResource implements RESTResource {
 
     private final Logger logger = LoggerFactory.getLogger(SecretsResource.class);
     private final SecretService secretService;
+    private final PlatformHardwareDetector hardwareDetector;
     private final UserConfirmation userConfirmation;
     private final int httpsPort;
     private final List<EncryptionKeyManager> keyManagers = new CopyOnWriteArrayList<>();
@@ -112,13 +117,15 @@ public class SecretsResource implements RESTResource {
 
     @Activate
     public SecretsResource(final @Reference SecretService secretService, final @Reference UserRegistry userRegistry,
-            BundleContext bundleContext) {
-        this(secretService, new UserConfirmation(userRegistry),
+            final @Reference PlatformHardwareDetector hardwareDetector, BundleContext bundleContext) {
+        this(secretService, hardwareDetector, new UserConfirmation(userRegistry),
                 HttpServiceUtil.getHttpServicePortSecure(bundleContext));
     }
 
-    SecretsResource(SecretService secretService, UserConfirmation userConfirmation, int httpsPort) {
+    SecretsResource(SecretService secretService, PlatformHardwareDetector hardwareDetector,
+            UserConfirmation userConfirmation, int httpsPort) {
         this.secretService = secretService;
+        this.hardwareDetector = hardwareDetector;
         this.userConfirmation = userConfirmation;
         this.httpsPort = httpsPort;
     }
@@ -155,6 +162,7 @@ public class SecretsResource implements RESTResource {
                         secretService.getDefaultEncryptionProviderId().orElse(null),
                         secretService.isPasswordEncryptionEnabled().orElse(null),
                         storage == null ? null : storage.getBackendId(),
+                        hardwareDetector.getHardware().stream().map(SecretsResource::toDTO).toList(),
                         keyManagers.stream().map(SecretsResource::toDTO)
                                 .sorted(Comparator.comparing(EncryptionKeyDTO::provider)).toList(),
                         UserConfirmation.isPrivateConnection(httpRequest), httpsPort > 0 ? httpsPort : null))
@@ -413,6 +421,16 @@ public class SecretsResource implements RESTResource {
     private static @Nullable String userName(SecurityContext securityContext) {
         Principal principal = securityContext.getUserPrincipal();
         return principal == null ? null : principal.getName();
+    }
+
+    private static PlatformHardwareDTO toDTO(PlatformHardware hardware) {
+        Enum<?> missing = hardware.missing();
+        return new PlatformHardwareDTO(toId(hardware.type()), toId(hardware.state()), hardware.name(),
+                missing == null ? null : toId(missing));
+    }
+
+    private static String toId(Enum<?> value) {
+        return value.name().toLowerCase(Locale.ROOT).replace('_', '-');
     }
 
     private static EncryptionKeyDTO toDTO(EncryptionKeyManager keyManager) {
