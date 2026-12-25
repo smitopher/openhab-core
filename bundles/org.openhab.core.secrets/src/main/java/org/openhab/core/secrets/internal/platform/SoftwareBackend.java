@@ -29,6 +29,7 @@ import java.security.interfaces.ECPublicKey;
 import java.security.spec.PKCS8EncodedKeySpec;
 import java.security.spec.X509EncodedKeySpec;
 import java.util.Arrays;
+import java.util.Base64;
 import java.util.Optional;
 
 import org.eclipse.jdt.annotation.NonNullByDefault;
@@ -38,16 +39,19 @@ import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
 /**
- * Seals values with a P-256 key that a file holds, for a host without supported hardware.
+ * Seals values with a P-256 key in a Java keystore, for a host without supported hardware.
  * <p>
- * <b>No hardware protects the key.</b> Anyone who can read the key file and the sealed values, for example from a
- * backup of the user data, can open every sealed value. The backend breaks rules 1 and 2 of the Secrets API RFC, and
+ * <b>No hardware protects the key.</b> The password of the keystore is in a file next to it, so anyone who can
+ * read the user data, for example from a backup, can open every sealed value. The backend breaks rules 1 and 2 of the
+ * Secrets API RFC, and
  * it exists because users without supported hardware asked for a way to try the Secrets API. So it starts only when
  * the configuration holds the confirmation word {@value #CONFIRMATION_WORD}, and it logs a warning at every start.
  * <p>
  * The backend uses the blob format of the hardware backends, {@link EcdhEnvelope}. Like the Secure Enclave backend,
- * it keeps the key file in a directory next to the sealed values, it creates the key on the first start, and it does
- * not create a key while the directory holds sealed values.
+ * it keeps its key in a directory next to the sealed values, it creates the key on the first start, and it does not
+ * create a key while the directory holds sealed values.
+ * <p>
+ * Before the keystore, the key was in an unencrypted file. The backend moves such a key to a keystore.
  *
  * @author Christopher Smith - Initial contribution
  */
@@ -56,13 +60,17 @@ class SoftwareBackend implements PlatformBackend {
 
     static final String ID = "software";
     static final String CONFIRMATION_WORD = "INSECURE";
-    static final String KEY_FILE_NAME = "key";
+    static final String KEY_FILE_NAME = KeyStoreFile.FILE_NAME;
+    static final String PASSWORD_FILE_NAME = "keystore-password";
+    static final String OLD_KEY_FILE_NAME = "key";
     static final int MAX_PLAINTEXT_SIZE = 1024 * 1024;
 
     /** "OHSW" */
     private static final byte[] KEY_FILE_MAGIC = "OHSW".getBytes(StandardCharsets.US_ASCII);
     private static final int KEY_FILE_VERSION = 1;
     private static final int MAX_KEY_FILE_SIZE = 8192;
+    private static final String ALIAS = "openhab-software";
+    private static final int PASSWORD_LENGTH = 32;
     private static final int MAX_BLOB_SIZE = MAX_PLAINTEXT_SIZE + 4096;
     private static final String CURVE = "secp256r1";
     private static final String SELF_TEST_NAME = "software-self-test";
@@ -82,7 +90,7 @@ class SoftwareBackend implements PlatformBackend {
     /**
      * @param confirmation the confirmation word from the configuration
      * @param directory the directory for the sealed blobs
-     * @param keyDirectory the directory for the key file. It must differ from <code>directory</code>.
+     * @param keyDirectory the directory for the key. It must differ from <code>directory</code>.
      */
     SoftwareBackend(@Nullable String confirmation, Path directory, Path keyDirectory) {
         this(confirmation, directory, keyDirectory, true);
@@ -128,6 +136,17 @@ class SoftwareBackend implements PlatformBackend {
         return unavailableReason;
     }
 
+    /**
+     * @return <code>true</code> if the directory has a key, also in the old format
+     */
+    static boolean hasKey(Path keyDirectory) {
+        return exists(keyDirectory.resolve(KEY_FILE_NAME)) || exists(keyDirectory.resolve(OLD_KEY_FILE_NAME));
+    }
+
+    private static boolean exists(Path file) {
+        return Files.exists(file, LinkOption.NOFOLLOW_LINKS);
+    }
+
     private @Nullable String connect() {
         if (!CONFIRMATION_WORD.equals(confirmation)) {
             return "The software backend is NOT SECURE: no hardware protects its key, so anyone who can read the user"
@@ -135,38 +154,113 @@ class SoftwareBackend implements PlatformBackend {
                     + " as the software confirmation.";
         }
         Path keyFile = keyDirectory.resolve(KEY_FILE_NAME);
+        Path oldKeyFile = keyDirectory.resolve(OLD_KEY_FILE_NAME);
         try {
             SoftwareTokenKey key;
-            boolean created = false;
-            if (Files.exists(keyFile, LinkOption.NOFOLLOW_LINKS)) {
-                byte[] file = PlatformFiles.read(keyFile, MAX_KEY_FILE_SIZE);
-                try {
-                    key = new SoftwareTokenKey(decode(file));
-                } finally {
-                    Arrays.fill(file, (byte) 0);
-                }
+            if (exists(keyFile)) {
+                key = readKeyStore(keyFile);
+                selfTest(key);
+            } else if (exists(oldKeyFile)) {
+                key = new SoftwareTokenKey(decodeAndClear(PlatformFiles.read(oldKeyFile, MAX_KEY_FILE_SIZE)));
+                selfTest(key);
+                writeKeyStore(key);
+                selfTest(readKeyStore(keyFile));
+                logger.info("Moved the software key for the platform secure storage to the keystore {}", keyFile);
             } else {
                 String reason = checkNoSealedValues(keyFile);
                 if (reason != null) {
                     return reason;
                 }
                 key = new SoftwareTokenKey(CURVE);
-                created = true;
-            }
-            selfTest(key);
-            if (created) {
-                byte[] file = encode(key.getKeyPair());
-                try {
-                    PlatformFiles.write(keyDirectory, KEY_FILE_NAME, file);
-                } finally {
-                    Arrays.fill(file, (byte) 0);
-                }
+                selfTest(key);
+                writeKeyStore(key);
                 logger.info("Created the software key for the platform secure storage in {}", keyFile);
             }
+            deleteOldKey(oldKeyFile, key);
             this.token = key;
             return null;
         } catch (GeneralSecurityException | PlatformKeyException e) {
-            return "Cannot use the software key in " + keyFile + ": " + Pkcs11Backend.describe(e);
+            return "Cannot use the software key in " + keyDirectory + ": " + Pkcs11Backend.describe(e);
+        }
+    }
+
+    /**
+     * Deletes the unencrypted key when the keystore has the same key, also if an earlier start could not delete it. A
+     * different key stays, because it can belong to sealed values from an older backup.
+     */
+    private void deleteOldKey(Path oldKeyFile, SoftwareTokenKey key) {
+        if (!exists(oldKeyFile)) {
+            return;
+        }
+        byte[] expected = encode(key.getKeyPair());
+        byte[] old = {};
+        try {
+            old = PlatformFiles.read(oldKeyFile, MAX_KEY_FILE_SIZE);
+            if (Arrays.equals(expected, old)) {
+                Files.delete(oldKeyFile);
+            } else {
+                logger.warn(
+                        "The unencrypted software key {} is not the key in the keystore, so openHAB does not use it."
+                                + " Delete it if you do not need it.",
+                        oldKeyFile);
+            }
+        } catch (IOException | PlatformKeyException e) {
+            logger.warn("Cannot delete the unencrypted software key {}: {}", oldKeyFile, Pkcs11Backend.describe(e));
+        } finally {
+            Arrays.fill(expected, (byte) 0);
+            Arrays.fill(old, (byte) 0);
+        }
+    }
+
+    private SoftwareTokenKey readKeyStore(Path keyFile) throws GeneralSecurityException, PlatformKeyException {
+        Path passwordFile = keyDirectory.resolve(PASSWORD_FILE_NAME);
+        if (!exists(passwordFile)) {
+            throw new PlatformKeyException(
+                    "The file " + passwordFile + " with the password of the keystore is missing");
+        }
+        KeyStoreFile keyStore = new KeyStoreFile(PlatformFiles.read(keyFile, KeyStoreFile.MAX_SIZE));
+        char[] password = toChars(PlatformFiles.read(passwordFile, MAX_KEY_FILE_SIZE));
+        try {
+            return new SoftwareTokenKey(decodeAndClear(keyStore.open(password)));
+        } finally {
+            Arrays.fill(password, '\0');
+        }
+    }
+
+    /**
+     * Writes the password first, because a password without a keystore does no harm.
+     */
+    private void writeKeyStore(SoftwareTokenKey key) throws PlatformKeyException {
+        byte[] random = new byte[PASSWORD_LENGTH];
+        RANDOM.nextBytes(random);
+        byte[] encodedPassword = Base64.getEncoder().encode(random);
+        byte[] secret = encode(key.getKeyPair());
+        char[] password = {};
+        try {
+            PlatformFiles.write(keyDirectory, PASSWORD_FILE_NAME, encodedPassword);
+            password = toChars(encodedPassword);
+            PlatformFiles.write(keyDirectory, KEY_FILE_NAME, KeyStoreFile.create(ALIAS, secret, password));
+        } finally {
+            Arrays.fill(random, (byte) 0);
+            Arrays.fill(secret, (byte) 0);
+            Arrays.fill(password, '\0');
+        }
+    }
+
+    private static char[] toChars(byte[] ascii) {
+        char[] chars = new char[ascii.length];
+        for (int i = 0; i < ascii.length; i++) {
+            chars[i] = (char) (ascii[i] & 0xff);
+        }
+        Arrays.fill(ascii, (byte) 0);
+        return chars;
+    }
+
+    private static KeyPair decodeAndClear(byte[] encoded) throws GeneralSecurityException {
+        try {
+            return decode(encoded);
+        } finally {
+            Arrays.fill(encoded, (byte) 0);
         }
     }
 
@@ -253,7 +347,8 @@ class SoftwareBackend implements PlatformBackend {
     }
 
     /**
-     * The key file: "OHSW", version 1, the length of the private key (2 bytes), the private key in PKCS#8, the length
+     * The secret in the keystore, and the content of the old key file: "OHSW", version 1, the length of the private key
+     * (2 bytes), the private key in PKCS#8, the length
      * of the public key (2 bytes) and the public key in X.509.
      */
     static byte[] encode(KeyPair keyPair) {

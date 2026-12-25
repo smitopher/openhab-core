@@ -14,11 +14,10 @@ package org.openhab.core.secrets.internal.local;
 
 import static org.junit.jupiter.api.Assertions.*;
 
-import java.util.Arrays;
-
 import org.eclipse.jdt.annotation.NonNullByDefault;
 import org.junit.jupiter.api.Test;
 import org.openhab.core.secrets.PlatformKeyException;
+import org.openhab.core.secrets.internal.platform.KeyStoreFile;
 
 /**
  * Tests {@link KeyFile}.
@@ -28,7 +27,7 @@ import org.openhab.core.secrets.PlatformKeyException;
 @NonNullByDefault
 class KeyFileTest {
 
-    private static final char[] PASSWORD = "correct-horse-ü".toCharArray();
+    private static final char[] PASSWORD = "correct-horse-~ 1".toCharArray();
 
     private final LocalKey key = LocalKey.random();
 
@@ -42,7 +41,7 @@ class KeyFileTest {
         assertEquals(MasterPasswordSource.ENVIRONMENT, file.getSource());
         assertEquals(key.id(), file.getKeyId());
         assertArrayEquals(key.toBytes(), file.decrypt(PASSWORD).toBytes());
-        assertEquals("correct-horse-ü", new String(PASSWORD));
+        assertEquals("correct-horse-~ 1", new String(PASSWORD));
     }
 
     @Test
@@ -54,22 +53,29 @@ class KeyFileTest {
     }
 
     @Test
-    void refusesAChangeInEachField() throws Exception {
+    void neverGivesAWrongKeyAfterAChange() throws Exception {
         byte[] content = encrypt();
-        // the last byte of each field, and the version and the source with a valid number
-        for (int i : new int[] { 3, 4, 5, 9, 13, 29, 41, 73, 89 }) {
+        for (int i = 0; i < content.length; i += 3) {
             byte[] changed = content.clone();
             changed[i] ^= 1;
-            assertThrows(PlatformKeyException.class, () -> new KeyFile(changed).decrypt(PASSWORD), "byte " + i);
+            try {
+                assertArrayEquals(key.toBytes(), new KeyFile(changed).decrypt(PASSWORD).toBytes(), "byte " + i);
+            } catch (PlatformKeyException e) {
+                // also good
+            }
         }
     }
 
     @Test
-    void refusesTheWrongLengthAndTooManyIterations() throws Exception {
-        byte[] content = encrypt();
-        assertThrows(PlatformKeyException.class, () -> new KeyFile(new byte[0]));
-        assertThrows(PlatformKeyException.class, () -> new KeyFile(Arrays.copyOf(content, KeyFile.SIZE - 1)));
-        content[10] = 0x7f;
-        assertThrows(PlatformKeyException.class, () -> new KeyFile(content));
+    void refusesAnotherKeystore() throws Exception {
+        for (String alias : new String[] { "mykey", "openhab-unknown-" + key.id(), "openhab-generated-xyz" }) {
+            byte[] content = KeyStoreFile.create(alias, key.toBytes(), PASSWORD);
+            assertThrows(PlatformKeyException.class, () -> new KeyFile(content), alias);
+        }
+        String otherId = LocalKey.random().id();
+        for (byte[] secret : new byte[][] { key.toBytes(), new byte[5] }) {
+            byte[] content = KeyStoreFile.create("openhab-generated-" + otherId, secret, PASSWORD);
+            assertThrows(PlatformKeyException.class, () -> new KeyFile(content).decrypt(PASSWORD));
+        }
     }
 }

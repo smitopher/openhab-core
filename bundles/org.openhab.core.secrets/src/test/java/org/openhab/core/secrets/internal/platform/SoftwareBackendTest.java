@@ -51,6 +51,14 @@ public class SoftwareBackendTest {
         return tempDir.resolve("software").resolve(SoftwareBackend.KEY_FILE_NAME);
     }
 
+    private Path oldKeyFile() {
+        return tempDir.resolve("software").resolve(SoftwareBackend.OLD_KEY_FILE_NAME);
+    }
+
+    private Path passwordFile() {
+        return tempDir.resolve("software").resolve(SoftwareBackend.PASSWORD_FILE_NAME);
+    }
+
     private SoftwareBackend backend(@Nullable String confirmation) {
         return new SoftwareBackend(confirmation, sealedDirectory(), tempDir.resolve("software"));
     }
@@ -126,10 +134,14 @@ public class SoftwareBackendTest {
     }
 
     @Test
-    public void writesTheKeyFileOutsideTheSealedDirectory() throws PlatformKeyException, IOException {
+    public void writesAKeystoreOutsideTheSealedDirectory() throws PlatformKeyException, IOException {
         storeOneValue();
 
-        assertTrue(new String(Files.readAllBytes(keyFile()), StandardCharsets.ISO_8859_1).startsWith("OHSW"));
+        KeyStoreFile keyStore = new KeyStoreFile(Files.readAllBytes(keyFile()));
+        assertTrue(
+                new String(keyStore.open(Files.readString(passwordFile()).toCharArray()), StandardCharsets.ISO_8859_1)
+                        .startsWith("OHSW"));
+        assertFalse(Files.exists(oldKeyFile()));
         assertEquals(1, PlatformFiles.countSealedValues(sealedDirectory()));
     }
 
@@ -140,6 +152,8 @@ public class SoftwareBackendTest {
 
         assertEquals(Set.of(PosixFilePermission.OWNER_READ, PosixFilePermission.OWNER_WRITE),
                 Files.getPosixFilePermissions(keyFile()));
+        assertEquals(Set.of(PosixFilePermission.OWNER_READ, PosixFilePermission.OWNER_WRITE),
+                Files.getPosixFilePermissions(passwordFile()));
         assertEquals(Set.of(PosixFilePermission.OWNER_READ, PosixFilePermission.OWNER_WRITE,
                 PosixFilePermission.OWNER_EXECUTE), Files.getPosixFilePermissions(keyFile().getParent()));
     }
@@ -156,21 +170,81 @@ public class SoftwareBackendTest {
     }
 
     @Test
-    public void refusesACorruptKeyFile() throws IOException {
-        Files.createDirectories(keyFile().getParent());
-        Files.writeString(keyFile(), "not a key file");
+    public void refusesACorruptKeystore() throws PlatformKeyException, IOException {
+        storeOneValue();
+        Files.writeString(keyFile(), "not a keystore");
 
-        assertRefused(SoftwareBackend.CONFIRMATION_WORD, "not a software key file");
+        assertRefused(SoftwareBackend.CONFIRMATION_WORD, "Cannot use the software key");
+        assertEquals("not a keystore", Files.readString(keyFile()));
     }
 
     @Test
-    public void refusesAKeyFileWhosePublicKeyDoesNotMatch() throws IOException, GeneralSecurityException {
+    public void refusesAKeystoreWithoutItsPassword() throws PlatformKeyException, IOException {
+        storeOneValue();
+        Files.delete(passwordFile());
+
+        assertRefused(SoftwareBackend.CONFIRMATION_WORD, "is missing");
+        assertFalse(Files.exists(passwordFile()));
+    }
+
+    /** As the alphas before the keystore did it */
+    private void useTheOldKeyFile() throws PlatformKeyException, IOException {
+        storeOneValue();
+        byte[] key = new KeyStoreFile(Files.readAllBytes(keyFile()))
+                .open(Files.readString(passwordFile()).toCharArray());
+        Files.write(oldKeyFile(), key);
+        Files.delete(keyFile());
+        Files.delete(passwordFile());
+    }
+
+    @Test
+    public void movesAnOldKeyToAKeystore() throws PlatformKeyException, IOException {
+        useTheOldKeyFile();
+
+        SoftwareBackend backend = availableBackend();
+
+        assertEquals("s3cr3t", new String(backend.load(NAME).orElseThrow(), StandardCharsets.UTF_8));
+        assertFalse(Files.exists(oldKeyFile()));
+        assertEquals("s3cr3t", new String(availableBackend().load(NAME).orElseThrow(), StandardCharsets.UTF_8));
+    }
+
+    @Test
+    public void finishesAMoveThatWasInterrupted() throws PlatformKeyException, IOException {
+        useTheOldKeyFile();
+        byte[] oldKey = Files.readAllBytes(oldKeyFile());
+        // the password was written, but not the keystore
+        Files.writeString(passwordFile(), "a-password-that-nothing-uses");
+        assertEquals("s3cr3t", new String(availableBackend().load(NAME).orElseThrow(), StandardCharsets.UTF_8));
+
+        // the keystore was written, but the old key not deleted
+        Files.write(oldKeyFile(), oldKey);
+        assertEquals("s3cr3t", new String(availableBackend().load(NAME).orElseThrow(), StandardCharsets.UTF_8));
+        assertFalse(Files.exists(oldKeyFile()));
+    }
+
+    @Test
+    public void keepsAnOldKeyThatIsNotTheKeyInTheKeystore() throws PlatformKeyException, IOException {
+        storeOneValue();
+        byte[] other = SoftwareBackend.encode(newKeyPair());
+        Files.write(oldKeyFile(), other);
+
+        assertEquals("s3cr3t", new String(availableBackend().load(NAME).orElseThrow(), StandardCharsets.UTF_8));
+        assertArrayEquals(other, Files.readAllBytes(oldKeyFile()));
+    }
+
+    @Test
+    public void refusesADamagedOldKeyFileAndKeepsIt() throws IOException, GeneralSecurityException {
+        Files.createDirectories(keyFile().getParent());
+        Files.writeString(oldKeyFile(), "not a key file");
+        assertRefused(SoftwareBackend.CONFIRMATION_WORD, "not a software key file");
+
         KeyPair first = newKeyPair();
         KeyPair second = newKeyPair();
-        Files.createDirectories(keyFile().getParent());
-        Files.write(keyFile(), SoftwareBackend.encode(new KeyPair(second.getPublic(), first.getPrivate())));
-
+        Files.write(oldKeyFile(), SoftwareBackend.encode(new KeyPair(second.getPublic(), first.getPrivate())));
         assertRefused(SoftwareBackend.CONFIRMATION_WORD, "Cannot use the software key");
+
+        assertTrue(Files.exists(oldKeyFile()));
+        assertFalse(Files.exists(keyFile()));
     }
 
     @Test

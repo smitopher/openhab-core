@@ -260,7 +260,7 @@ class MasterPasswords {
         if (value == null || value.isEmpty()) {
             throw new PlatformKeyException("The environment variable " + VARIABLE + " is not set");
         }
-        return checkLength(value.toCharArray(), "The environment variable " + VARIABLE);
+        return checkPassword(value.toCharArray(), "The environment variable " + VARIABLE);
     }
 
     private Optional<char[]> readHardware() throws PlatformKeyException {
@@ -312,16 +312,24 @@ class MasterPasswords {
             char[] password = new char[decoded.remaining()];
             decoded.get(password);
             Arrays.fill(decoded.array(), '\0');
-            return checkLength(password, "The master password in " + name);
+            return checkPassword(password, "The master password in " + name);
         } catch (CharacterCodingException e) {
             throw new PlatformKeyException("The master password file " + name + " is not UTF-8 text");
         }
     }
 
-    private static char[] checkLength(char[] password, String what) throws PlatformKeyException {
+    private static char[] checkPassword(char[] password, String what) throws PlatformKeyException {
         if (password.length < MIN_LENGTH) {
             Arrays.fill(password, '\0');
             throw new PlatformKeyException(what + " has fewer than " + MIN_LENGTH + " characters");
+        }
+        for (char character : password) {
+            // the encryption of a Java keystore takes no other characters
+            if (character < ' ' || character > '~') {
+                Arrays.fill(password, '\0');
+                throw new PlatformKeyException(what + " has characters that a Java keystore does not accept. Use only"
+                        + " English letters, digits, spaces and the usual punctuation");
+            }
         }
         return password;
     }
