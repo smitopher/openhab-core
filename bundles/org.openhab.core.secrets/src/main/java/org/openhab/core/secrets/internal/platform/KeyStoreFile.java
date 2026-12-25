@@ -34,10 +34,11 @@ import org.openhab.core.secrets.PlatformKeyException;
  * The content of a Java keystore in the format PKCS#12 that holds one secret. <code>keytool</code> can open it.
  * <p>
  * The entry is encrypted with AES-256 and a key from PBKDF2 with HMAC-SHA512. The class sets both, because the defaults
- * depend on the version and the settings of Java. The keystore has no outer checksum (MAC) for two reasons: Java
- * versions differ in its default format, so an older Java could not open the file of a newer one, and its own key
- * derivation has fewer iterations, so it would make it easier to guess the password. The caller must therefore check
- * that the secret is the expected one.
+ * depend on the version and the settings of Java.
+ * <p>
+ * The keystore has no outer checksum (MAC). By default, Java derives the key of the checksum from the same password
+ * with far fewer iterations than the entry has, so the checksum would make it faster to guess the password. The caller
+ * must therefore check that the secret is the expected one.
  *
  * @author Christopher Smith - Initial contribution
  */
