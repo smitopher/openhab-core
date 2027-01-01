@@ -15,17 +15,20 @@ package org.openhab.core.secrets;
 import java.net.URI;
 import java.util.Collection;
 import java.util.Optional;
+import java.util.Set;
 
 import org.eclipse.jdt.annotation.NonNullByDefault;
 
 /**
- * A secrets store that resolves <code>${SECRET:name}</code> and <code>${SECRET:provider/name}</code> references.
+ * A secrets store that resolves <code>${SECRET:name}</code> and <code>${SECRET:provider/name}</code> references. A
+ * reference can select a field, as in <code>${SECRET:provider/name#field}</code>. Core splits off the field, so a
+ * provider gets only the name of the secret.
  * <p>
  * Secrets add-ons register implementations as OSGi services. Core ships no implementation.
  * <p>
- * Values are passed as <code>char[]</code>, so the caller can clear them after use. A provider must not keep a
- * reference to an array that it returns or receives. Implementations can be called from any thread and must be
- * thread-safe. They must not log values or put them into exception messages.
+ * A {@link Secret} can be closed, which overwrites its values. A provider must not keep a reference to a secret that it
+ * returns or receives. Implementations can be called from any thread and must be thread-safe. They must not log values
+ * or put them into exception messages.
  *
  * @author Christopher Smith - Initial contribution
  */
@@ -41,14 +44,22 @@ public interface SecretProvider {
     String getId();
 
     /**
+     * Returns the shapes that a secret in this store can have, so that a user interface can offer them. The set must
+     * not change while the service is registered.
+     *
+     * @return the supported shapes
+     */
+    Set<SecretShape> getShapes();
+
+    /**
      * Reads a secret.
      *
-     * @param name the name of the secret, without the provider id
-     * @return the value, or an empty {@link Optional} if the secret does not exist. The caller clears the array.
+     * @param name the name of the secret, without the provider id and without a field
+     * @return the secret, or an empty {@link Optional} if it does not exist. The caller closes it.
      * @throws SecretProviderException if the store is not available at the moment. A provider must not report an
      *             outage as a missing secret.
      */
-    Optional<char[]> get(String name) throws SecretProviderException;
+    Optional<Secret> get(String name) throws SecretProviderException;
 
     /**
      * Lists the secrets in this store.
@@ -59,21 +70,21 @@ public interface SecretProvider {
     Collection<SecretInfo> list() throws SecretProviderException;
 
     /**
-     * @return <code>true</code> if {@link #put(String, char[])} and {@link #remove(String)} are supported
+     * @return <code>true</code> if {@link #put(String, Secret)} and {@link #remove(String)} are supported
      */
     default boolean isWritable() {
         return false;
     }
 
     /**
-     * Creates or replaces a secret.
+     * Creates a secret, or replaces it with all its fields.
      *
      * @param name the name of the secret, without the provider id
-     * @param value the value. The caller clears the array after the call.
+     * @param secret the secret. The caller closes it after the call.
      * @throws SecretProviderException if the store is not available at the moment
      * @throws UnsupportedOperationException if the provider is not writable
      */
-    default void put(String name, char[] value) throws SecretProviderException {
+    default void put(String name, Secret secret) throws SecretProviderException {
         throw new UnsupportedOperationException();
     }
 

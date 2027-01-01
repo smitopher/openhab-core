@@ -80,8 +80,13 @@ public class SecretServiceOSGiTest extends JavaOSGiTest {
             }
 
             @Override
-            public Optional<char[]> get(String name) {
-                return "pw".equals(name) ? Optional.of("s3cr3t".toCharArray()) : Optional.empty();
+            public Set<SecretShape> getShapes() {
+                return Set.of(SecretShape.VALUE);
+            }
+
+            @Override
+            public Optional<Secret> get(String name) {
+                return "pw".equals(name) ? Optional.of(Secret.of("s3cr3t".toCharArray())) : Optional.empty();
             }
 
             @Override
@@ -109,12 +114,13 @@ public class SecretServiceOSGiTest extends JavaOSGiTest {
             }
 
             @Override
-            public String encrypt(char[] plaintext, String context) {
-                return new StringBuilder(new String(plaintext)).reverse() + "|" + context;
+            public Ciphertext encrypt(char[] plaintext, String context) {
+                return new Ciphertext(new StringBuilder(new String(plaintext)).reverse() + "|" + context);
             }
 
             @Override
-            public char[] decrypt(String ciphertext, String context) throws SecretProviderException {
+            public char[] decrypt(Ciphertext encrypted, String context) throws SecretProviderException {
+                String ciphertext = encrypted.text();
                 int separator = ciphertext.lastIndexOf('|');
                 if (separator < 0 || !ciphertext.substring(separator + 1).equals(context)) {
                     throw new DecryptionException("wrong context");

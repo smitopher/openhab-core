@@ -17,6 +17,7 @@ import java.util.Arrays;
 import java.util.Comparator;
 import java.util.List;
 import java.util.Locale;
+import java.util.Map.Entry;
 import java.util.concurrent.CopyOnWriteArrayList;
 
 import org.eclipse.jdt.annotation.NonNullByDefault;
@@ -33,6 +34,7 @@ import org.openhab.core.io.rest.secrets.EncryptionKeyDTO;
 import org.openhab.core.io.rest.secrets.EncryptionKeyRequestDTO;
 import org.openhab.core.io.rest.secrets.PlatformHardwareDTO;
 import org.openhab.core.io.rest.secrets.RecoveryKeyDTO;
+import org.openhab.core.io.rest.secrets.SecretShapesDTO;
 import org.openhab.core.io.rest.secrets.SecretStoreUserRequestDTO;
 import org.openhab.core.io.rest.secrets.SecretsStatusDTO;
 import org.openhab.core.net.HttpServiceUtil;
@@ -44,6 +46,7 @@ import org.openhab.core.secrets.PlatformHardwareDetector;
 import org.openhab.core.secrets.PlatformSecureStorage;
 import org.openhab.core.secrets.SecretProviderException;
 import org.openhab.core.secrets.SecretService;
+import org.openhab.core.secrets.SecretShape;
 import org.openhab.core.secrets.SecretStoreUserManager;
 import org.osgi.framework.BundleContext;
 import org.osgi.service.component.annotations.Activate;
@@ -165,7 +168,11 @@ public class SecretsResource implements RESTResource {
                         hardwareDetector.getHardware().stream().map(SecretsResource::toDTO).toList(),
                         keyManagers.stream().map(SecretsResource::toDTO)
                                 .sorted(Comparator.comparing(EncryptionKeyDTO::provider)).toList(),
-                        UserConfirmation.isPrivateConnection(httpRequest), httpsPort > 0 ? httpsPort : null))
+                        UserConfirmation.isPrivateConnection(httpRequest), httpsPort > 0 ? httpsPort : null,
+                        secretService.getSecretShapes().entrySet().stream().sorted(Entry.comparingByKey())
+                                .map(entry -> new SecretShapesDTO(entry.getKey(),
+                                        entry.getValue().stream().sorted().map(SecretShape::getId).toList()))
+                                .toList()))
                 .cacheControl(RESTConstants.CACHE_CONTROL).build();
     }
 

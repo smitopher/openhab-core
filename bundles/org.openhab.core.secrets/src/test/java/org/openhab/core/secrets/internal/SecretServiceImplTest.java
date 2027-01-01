@@ -33,11 +33,14 @@ import org.openhab.core.config.core.variable.VariableContext;
 import org.openhab.core.config.core.variable.VariableResolutionException;
 import org.openhab.core.config.core.variable.VariableResolutionException.Reason;
 import org.openhab.core.config.core.variable.VariableResolver;
+import org.openhab.core.secrets.Ciphertext;
 import org.openhab.core.secrets.DecryptionException;
 import org.openhab.core.secrets.EncryptionProvider;
+import org.openhab.core.secrets.Secret;
 import org.openhab.core.secrets.SecretInfo;
 import org.openhab.core.secrets.SecretProvider;
 import org.openhab.core.secrets.SecretProviderException;
+import org.openhab.core.secrets.SecretShape;
 import org.osgi.framework.Constants;
 
 /**
@@ -71,7 +74,7 @@ public class SecretServiceImplTest {
         }
 
         @Override
-        public Optional<char[]> get(String name) throws SecretProviderException {
+        public Optional<Secret> get(String name) throws SecretProviderException {
             if (!available) {
                 throw new SecretProviderException("sealed");
             }
@@ -81,7 +84,12 @@ public class SecretServiceImplTest {
             }
             char[] chars = value.toCharArray();
             returned.add(chars);
-            return Optional.of(chars);
+            return Optional.of(Secret.of(chars));
+        }
+
+        @Override
+        public Set<SecretShape> getShapes() {
+            return Set.of(SecretShape.VALUE);
         }
 
         @Override
@@ -109,13 +117,15 @@ public class SecretServiceImplTest {
         }
 
         @Override
-        public String encrypt(char[] plaintext, String context) throws SecretProviderException {
+        public Ciphertext encrypt(char[] plaintext, String context) throws SecretProviderException {
             String override = ciphertextOverride;
-            return override != null ? override : new StringBuilder(new String(plaintext)).reverse() + "|" + context;
+            return new Ciphertext(
+                    override != null ? override : new StringBuilder(new String(plaintext)).reverse() + "|" + context);
         }
 
         @Override
-        public char[] decrypt(String ciphertext, String context) throws SecretProviderException {
+        public char[] decrypt(Ciphertext encrypted, String context) throws SecretProviderException {
+            String ciphertext = encrypted.text();
             if (!available) {
                 throw new SecretProviderException("unreachable");
             }
@@ -246,6 +256,66 @@ public class SecretServiceImplTest {
         assertEquals(Reason.MALFORMED, secretFailure("/pw"));
         assertEquals(Reason.MALFORMED, secretFailure("store/"));
         assertEquals(Reason.MALFORMED, secretFailure("Store/pw"));
+    }
+
+    private static class LoginProvider extends MapSecretProvider {
+        private @Nullable String requested;
+        private char[] password = {};
+
+        LoginProvider(String id) {
+            super(id, Map.of());
+        }
+
+        @Override
+        public Set<SecretShape> getShapes() {
+            return Set.of(SecretShape.LOGIN, SecretShape.FIELDS);
+        }
+
+        @Override
+        public Optional<Secret> get(String name) {
+            requested = name;
+            password = "s3cr3t".toCharArray();
+            return Optional.of(Secret.ofLogin("iot".toCharArray(), password));
+        }
+    }
+
+    @Test
+    public void aReferenceSelectsAField() {
+        LoginProvider provider = new LoginProvider("store");
+        add(provider);
+
+        assertEquals("iot", secretService.resolveSecret("router#username", CONTEXT));
+        assertEquals("s3cr3t", secretService.resolveSecret("store/home/router#password", CONTEXT));
+        // the provider never sees the field, and the other values are cleared too
+        assertEquals("home/router", provider.requested);
+        assertArrayEquals(new char[6], provider.password);
+    }
+
+    @Test
+    public void aMissingFieldIsNotAMissingSecret() {
+        add(new LoginProvider("store"));
+
+        assertEquals(Reason.NO_SUCH_FIELD, secretFailure("router#token"));
+        assertEquals(Reason.NO_SUCH_FIELD, secretFailure("router"));
+    }
+
+    @Test
+    public void malformedFields() {
+        add(new LoginProvider("store"));
+
+        for (String expression : List.of("router#", "#username", "store/#username", "router#a#b")) {
+            assertEquals(Reason.MALFORMED, secretFailure(expression), expression);
+        }
+    }
+
+    @Test
+    public void reportsTheShapesOfEachProvider() {
+        add(new MapSecretProvider("store", Map.of()));
+        add(new LoginProvider("logins"));
+
+        assertEquals(
+                Map.of("store", Set.of(SecretShape.VALUE), "logins", Set.of(SecretShape.LOGIN, SecretShape.FIELDS)),
+                secretService.getSecretShapes());
     }
 
     @Test

@@ -17,12 +17,14 @@ import java.util.Arrays;
 import java.util.Collection;
 import java.util.Locale;
 import java.util.Map;
+import java.util.Map.Entry;
 import java.util.Objects;
 import java.util.Optional;
 import java.util.Set;
 import java.util.TreeSet;
 import java.util.concurrent.CopyOnWriteArraySet;
 import java.util.regex.Pattern;
+import java.util.stream.Collectors;
 
 import org.eclipse.jdt.annotation.NonNullByDefault;
 import org.eclipse.jdt.annotation.Nullable;
@@ -30,14 +32,16 @@ import org.openhab.core.config.core.ConfigOptionProvider;
 import org.openhab.core.config.core.ConfigurableService;
 import org.openhab.core.config.core.ParameterOption;
 import org.openhab.core.config.core.variable.VariableContext;
-import org.openhab.core.config.core.variable.VariableReferences;
 import org.openhab.core.config.core.variable.VariableResolutionException;
 import org.openhab.core.config.core.variable.VariableResolutionException.Reason;
+import org.openhab.core.secrets.Ciphertext;
 import org.openhab.core.secrets.DecryptionException;
 import org.openhab.core.secrets.EncryptionProvider;
+import org.openhab.core.secrets.Secret;
 import org.openhab.core.secrets.SecretProvider;
 import org.openhab.core.secrets.SecretProviderException;
 import org.openhab.core.secrets.SecretService;
+import org.openhab.core.secrets.SecretShape;
 import org.openhab.core.secrets.internal.ProviderRegistrations.BindResult;
 import org.osgi.framework.Constants;
 import org.osgi.service.component.annotations.Activate;
@@ -77,6 +81,7 @@ public class SecretServiceImpl implements SecretService, ConfigOptionProvider {
     static final String ENCRYPTED_NAMESPACE = "ENCRYPTED";
 
     private static final Pattern PROVIDER_ID_PATTERN = Pattern.compile("[a-z0-9][a-z0-9_-]*");
+    private static final Pattern FIELD_PATTERN = Pattern.compile("[^#/]+");
 
     private final Logger logger = LoggerFactory.getLogger(SecretServiceImpl.class);
 
@@ -182,6 +187,12 @@ public class SecretServiceImpl implements SecretService, ConfigOptionProvider {
     }
 
     @Override
+    public Map<String, Set<SecretShape>> getSecretShapes() {
+        return secretProviders.getActive().entrySet().stream().collect(
+                Collectors.toUnmodifiableMap(Entry::getKey, entry -> Set.copyOf(entry.getValue().getShapes())));
+    }
+
+    @Override
     public Set<String> getEncryptionProviderIds() {
         return Set.copyOf(encryptionProviders.getActive().keySet());
     }
@@ -227,20 +238,19 @@ public class SecretServiceImpl implements SecretService, ConfigOptionProvider {
         if (provider == null) {
             throw new SecretProviderException("No encryption provider with the id '" + providerId + "'");
         }
-        String ciphertext = provider.encrypt(plaintext, context);
-        String reference = "${" + ENCRYPTED_NAMESPACE + ":" + providerId + "/" + ciphertext + "}";
-        // The configuration resolver refuses a nested "${" as malformed
-        if (ciphertext.isEmpty() || !VariableReferences.isReference(reference) || ciphertext.contains("${")) {
+        try {
+            return "${" + ENCRYPTED_NAMESPACE + ":" + providerId + "/" + provider.encrypt(plaintext, context).text()
+                    + "}";
+        } catch (IllegalArgumentException e) {
             throw new SecretProviderException(
                     "Encryption provider '" + providerId + "' returned a ciphertext that is not usable in a reference");
         }
-        return reference;
     }
 
     /**
      * Resolves the expression of a <code>${SECRET:}</code> reference.
      *
-     * @param expression <code>name</code> or <code>provider/name</code>
+     * @param expression <code>name</code> or <code>provider/name</code>, and optionally <code>#field</code>
      * @param context the parameter that contains the reference
      * @return the value
      * @throws VariableResolutionException if the reference cannot be resolved
@@ -261,21 +271,38 @@ public class SecretServiceImpl implements SecretService, ConfigOptionProvider {
             name = expression;
             providerId = defaultProviderId(providers, expression, context);
         }
+        // The field has no slash, so a name with a slash and a field is not ambiguous
+        int hash = name.indexOf('#');
+        String field = hash < 0 ? null : name.substring(hash + 1);
+        if (hash >= 0) {
+            name = name.substring(0, hash);
+        }
+        if (name.isEmpty() || field != null && !FIELD_PATTERN.matcher(field).matches()) {
+            throw new VariableResolutionException(Reason.MALFORMED, SECRET_NAMESPACE, expression, context);
+        }
         SecretProvider provider = providers.get(providerId);
         if (provider == null) {
             throw new VariableResolutionException(Reason.UNKNOWN_PROVIDER, SECRET_NAMESPACE, expression, context);
         }
-        Optional<char[]> value;
+        Optional<Secret> found;
         try {
-            value = provider.get(name);
+            found = provider.get(name);
         } catch (SecretProviderException e) {
             logger.debug("Secret provider '{}' is not available: {}", providerId, e.getMessage());
             throw new VariableResolutionException(Reason.UNAVAILABLE, SECRET_NAMESPACE, expression, context);
         }
-        if (value.isEmpty()) {
+        if (found.isEmpty()) {
             throw new VariableResolutionException(Reason.NOT_FOUND, SECRET_NAMESPACE, expression, context);
         }
-        return toStringAndClear(value.get());
+        try (Secret secret = found.get()) {
+            Optional<char[]> value = field == null ? secret.get() : secret.get(field);
+            if (value.isEmpty()) {
+                logger.debug("The secret '{}' of the provider '{}' has the fields {}", name, providerId,
+                        new TreeSet<>(secret.getFieldNames()));
+                throw new VariableResolutionException(Reason.NO_SUCH_FIELD, SECRET_NAMESPACE, expression, context);
+            }
+            return toStringAndClear(value.get());
+        }
     }
 
     private String defaultProviderId(Map<String, SecretProvider> providers, String expression,
@@ -304,7 +331,7 @@ public class SecretServiceImpl implements SecretService, ConfigOptionProvider {
         int slash = expression.indexOf('/');
         String providerId = slash < 0 ? "" : expression.substring(0, slash);
         String ciphertext = expression.substring(slash + 1);
-        if (!PROVIDER_ID_PATTERN.matcher(providerId).matches() || ciphertext.isEmpty()) {
+        if (!PROVIDER_ID_PATTERN.matcher(providerId).matches() || ciphertext.isEmpty() || ciphertext.contains("${")) {
             throw new VariableResolutionException(Reason.MALFORMED, ENCRYPTED_NAMESPACE, expression, context);
         }
         EncryptionProvider provider = encryptionProviders.get(providerId);
@@ -313,7 +340,7 @@ public class SecretServiceImpl implements SecretService, ConfigOptionProvider {
         }
         char[] plaintext;
         try {
-            plaintext = provider.decrypt(ciphertext, context.encryptionContext());
+            plaintext = provider.decrypt(new Ciphertext(ciphertext), context.encryptionContext());
         } catch (DecryptionException e) {
             logger.debug("Encryption provider '{}' cannot decrypt the value of '{}': {}", providerId,
                     context.encryptionContext(), e.getMessage());

@@ -21,6 +21,7 @@ import java.util.Map;
 import org.eclipse.jdt.annotation.NonNullByDefault;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
+import org.openhab.core.secrets.Ciphertext;
 import org.openhab.core.secrets.DecryptionException;
 import org.openhab.core.secrets.SecretProviderException;
 import org.openhab.core.test.java.JavaTest;
@@ -46,7 +47,7 @@ class LocalEncryptionProviderTest extends JavaTest {
     }
 
     private static String encrypt(LocalEncryptionProvider provider) throws SecretProviderException {
-        return provider.encrypt("correct-horse".toCharArray(), CONTEXT);
+        return provider.encrypt("correct-horse".toCharArray(), CONTEXT).text();
     }
 
     @Test
@@ -57,14 +58,14 @@ class LocalEncryptionProviderTest extends JavaTest {
         assertEquals(LocalKey.keyIdOf(value), LocalKey.keyIdOf(encrypt(provider)));
 
         // a new instance, as after a restart
-        assertEquals("correct-horse", new String(provider("host").decrypt(value, CONTEXT)));
+        assertEquals("correct-horse", new String(provider("host").decrypt(new Ciphertext(value), CONTEXT)));
     }
 
     @Test
     void doesNotCreateAKeyToDecrypt() throws Exception {
         String value = encrypt(provider("other"));
         SecretProviderException e = assertThrows(SecretProviderException.class,
-                () -> provider("host").decrypt(value, CONTEXT));
+                () -> provider("host").decrypt(new Ciphertext(value), CONTEXT));
         // the reference waits for a key, so it is not a wrong value
         assertFalse(e instanceof DecryptionException);
         assertFalse(Files.exists(folder.resolve("host")));
@@ -75,15 +76,15 @@ class LocalEncryptionProviderTest extends JavaTest {
         String value = encrypt(provider("other"));
         LocalEncryptionProvider provider = provider("host");
         encrypt(provider);
-        assertThrows(DecryptionException.class, () -> provider.decrypt(value, CONTEXT));
+        assertThrows(DecryptionException.class, () -> provider.decrypt(new Ciphertext(value), CONTEXT));
     }
 
     @Test
     void readsAValueOfTheEarlierAddOnWithItsRecoveryKey() throws Exception {
         LocalKeyStore store = store("host");
         store.store(LocalKey.fromRecoveryKey(LocalKeyTest.KNOWN_RECOVERY_KEY));
-        assertEquals("correct-horse-ü",
-                new String(new LocalEncryptionProvider(store).decrypt(LocalKeyTest.KNOWN_VALUE, LocalKeyTest.CONTEXT)));
+        assertEquals("correct-horse-ü", new String(new LocalEncryptionProvider(store)
+                .decrypt(new Ciphertext(LocalKeyTest.KNOWN_VALUE), LocalKeyTest.CONTEXT)));
     }
 
     @Test

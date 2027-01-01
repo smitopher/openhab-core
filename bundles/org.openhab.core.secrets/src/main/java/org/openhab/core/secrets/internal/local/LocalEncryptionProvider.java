@@ -16,6 +16,7 @@ import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
 
 import org.eclipse.jdt.annotation.NonNullByDefault;
+import org.openhab.core.secrets.Ciphertext;
 import org.openhab.core.secrets.DecryptionException;
 import org.openhab.core.secrets.EncryptionProvider;
 import org.openhab.core.secrets.PlatformKeyException;
@@ -69,17 +70,17 @@ public class LocalEncryptionProvider implements EncryptionProvider {
     }
 
     @Override
-    public String encrypt(char[] plaintext, String context) throws SecretProviderException {
+    public Ciphertext encrypt(char[] plaintext, String context) throws SecretProviderException {
         try {
-            return keyStore.loadOrCreate().encrypt(plaintext, context);
+            return new Ciphertext(keyStore.loadOrCreate().encrypt(plaintext, context));
         } catch (PlatformKeyException e) {
             throw new SecretProviderException("Cannot encrypt: " + e.getMessage(), e);
         }
     }
 
     @Override
-    public char[] decrypt(String ciphertext, String context) throws SecretProviderException {
-        String keyId = LocalKey.keyIdOf(ciphertext);
+    public char[] decrypt(Ciphertext ciphertext, String context) throws SecretProviderException {
+        String keyId = LocalKey.keyIdOf(ciphertext.text());
         LocalKey key;
         try {
             key = keyStore.load().orElse(null);
@@ -99,6 +100,6 @@ public class LocalEncryptionProvider implements EncryptionProvider {
             throw new DecryptionException(
                     "The value needs the key " + keyId + ", but this host has the key " + key.id());
         }
-        return key.decrypt(ciphertext, context);
+        return key.decrypt(ciphertext.text(), context);
     }
 }

@@ -16,6 +16,8 @@ import java.io.IOException;
 import java.util.Arrays;
 import java.util.List;
 import java.util.Optional;
+import java.util.TreeMap;
+import java.util.stream.Collectors;
 
 import org.eclipse.jdt.annotation.NonNullByDefault;
 import org.openhab.core.io.console.Console;
@@ -26,6 +28,7 @@ import org.openhab.core.secrets.EncryptionKeyException.Reason;
 import org.openhab.core.secrets.EncryptionKeyState;
 import org.openhab.core.secrets.SecretProviderException;
 import org.openhab.core.secrets.SecretService;
+import org.openhab.core.secrets.SecretShape;
 import org.osgi.service.component.annotations.Activate;
 import org.osgi.service.component.annotations.Component;
 import org.osgi.service.component.annotations.Reference;
@@ -96,6 +99,9 @@ public class SecretsConsoleCommand extends AbstractConsoleCommandExtension {
     }
 
     private void status(Console console) {
+        new TreeMap<>(secretService.getSecretShapes())
+                .forEach((provider, shapes) -> console.println("Secrets store: " + provider + ", shapes: "
+                        + shapes.stream().sorted().map(SecretShape::getId).collect(Collectors.joining(", "))));
         EncryptionKeyState state = manager.getKeyState();
         console.println("Master password: " + state.protection());
         if (state.warning() != null) {

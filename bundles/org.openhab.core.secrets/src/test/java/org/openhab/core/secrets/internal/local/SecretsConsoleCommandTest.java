@@ -25,6 +25,7 @@ import java.util.Deque;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
+import java.util.Set;
 
 import org.eclipse.jdt.annotation.NonNullByDefault;
 import org.eclipse.jdt.annotation.Nullable;
@@ -34,6 +35,7 @@ import org.junit.jupiter.api.io.TempDir;
 import org.openhab.core.io.console.Console;
 import org.openhab.core.secrets.PlatformKeyException;
 import org.openhab.core.secrets.SecretService;
+import org.openhab.core.secrets.SecretShape;
 import org.osgi.service.component.ComponentContext;
 
 /**
@@ -115,6 +117,9 @@ class SecretsConsoleCommandTest {
 
     @Test
     void statusSaysWhatToDoNext() throws Exception {
+        when(secretService.getSecretShapes())
+                .thenReturn(Map.of("openbao", Set.of(SecretShape.KEY_PAIR, SecretShape.VALUE)));
+        assertTrue(run("status").output().contains("Secrets store: openbao, shapes: value, key-pair"));
         assertTrue(run("status").output().contains("Key: none. The first"));
 
         LocalKey key = store.loadOrCreate();
