@@ -12,6 +12,7 @@
  */
 package org.openhab.core.config.core.variable;
 
+import java.util.Set;
 import java.util.function.Consumer;
 
 import org.eclipse.jdt.annotation.NonNullByDefault;
@@ -61,4 +62,35 @@ public interface ConfigurationResolver {
      * @param listener the listener to remove
      */
     void removeChangeListener(Consumer<String> listener);
+
+    /**
+     * Adds a listener that is called when a reference that was resolved before has a new value. The listener gets the
+     * UIDs of the affected entities, as they were passed to {@link #resolve(Configuration, String)}. An affected entity
+     * should resolve its configuration again, because its current values can stop working soon.
+     *
+     * <p>
+     * The rules for threads of {@link #addChangeListener(Consumer)} apply. The default implementation never calls the
+     * listener.
+     *
+     * @param listener the listener to add
+     */
+    default void addValueListener(Consumer<Set<String>> listener) {
+    }
+
+    /**
+     * Removes a listener added with {@link #addValueListener(Consumer)}.
+     *
+     * @param listener the listener to remove
+     */
+    default void removeValueListener(Consumer<Set<String>> listener) {
+    }
+
+    /**
+     * Tells the resolvers that an entity no longer uses its resolved values, for example because it was removed. It can
+     * resolve its configuration again later. The default implementation does nothing.
+     *
+     * @param targetUID the UID of the entity, as it was passed to {@link #resolve(Configuration, String)}
+     */
+    default void release(String targetUID) {
+    }
 }

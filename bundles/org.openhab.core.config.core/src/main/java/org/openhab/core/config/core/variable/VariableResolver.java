@@ -12,6 +12,9 @@
  */
 package org.openhab.core.config.core.variable;
 
+import java.util.Set;
+import java.util.function.Consumer;
+
 import org.eclipse.jdt.annotation.NonNullByDefault;
 
 /**
@@ -74,5 +77,39 @@ public interface VariableResolver {
      * @param listener the listener to remove
      */
     default void removeChangeListener(Runnable listener) {
+    }
+
+    /**
+     * Adds a listener that is called when this resolver has a new value for a reference that it resolved before, for
+     * example because a password expired. The listener gets the UIDs of the affected entities, which are the
+     * {@link VariableContext#targetUID()} of the earlier calls. The framework then resolves their configuration again
+     * and gives the new values to them, which can interrupt their work for a moment. So a resolver must not call the
+     * listener when the values stayed the same. The default implementation never calls the listener.
+     *
+     * <p>
+     * The rules for threads and locks of {@link #addChangeListener(Runnable)} apply. An implementation that overrides
+     * this method must also override {@link #removeValueListener(Consumer)}.
+     *
+     * @param listener the listener to add
+     */
+    default void addValueListener(Consumer<Set<String>> listener) {
+    }
+
+    /**
+     * Removes a listener added with {@link #addValueListener(Consumer)}. The default implementation does nothing.
+     *
+     * @param listener the listener to remove
+     */
+    default void removeValueListener(Consumer<Set<String>> listener) {
+    }
+
+    /**
+     * Tells this resolver that an entity no longer uses the values that were resolved for it. A resolver that keeps
+     * something for its users, such as a login with a limited life, can then give it back. The entity can resolve its
+     * references again at any time, also immediately after this call. The default implementation does nothing.
+     *
+     * @param targetUID the UID of the entity, as in {@link VariableContext#targetUID()}
+     */
+    default void release(String targetUID) {
     }
 }

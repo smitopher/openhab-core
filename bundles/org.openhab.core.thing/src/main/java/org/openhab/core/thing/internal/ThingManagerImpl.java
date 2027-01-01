@@ -166,6 +166,7 @@ public class ThingManagerImpl implements ReadyTracker, ThingManager, ThingTracke
     private final Set<ThingUID> thingUpdatedLock = ConcurrentHashMap.newKeySet();
     private final Map<ThingUID, PendingResolution> pendingResolutions = new ConcurrentHashMap<>();
     private final Consumer<String> referencesChangedListener = this::referencesChanged;
+    private final Consumer<Set<String>> valuesChangedListener = this::valuesChanged;
 
     /**
      * A Thing that waits until its variable references can be resolved.
@@ -242,11 +243,13 @@ public class ThingManagerImpl implements ReadyTracker, ThingManager, ThingTracke
         readyService.registerTracker(this, new ReadyMarkerFilter().withType(StartLevelService.STARTLEVEL_MARKER_TYPE)
                 .withIdentifier(Integer.toString(StartLevelService.STARTLEVEL_STATES)));
         configurationResolver.addChangeListener(referencesChangedListener);
+        configurationResolver.addValueListener(valuesChangedListener);
     }
 
     @Deactivate
     protected synchronized void deactivate() {
         configurationResolver.removeChangeListener(referencesChangedListener);
+        configurationResolver.removeValueListener(valuesChangedListener);
         thingRegistry.removeThingTracker(this);
         for (ThingHandlerFactory factory : thingHandlerFactories) {
             removeThingHandlerFactory(factory);
@@ -460,6 +463,8 @@ public class ThingManagerImpl implements ReadyTracker, ThingManager, ThingTracke
             lock.lock();
             try {
                 ThingHandler thingHandler = replaceThing(oldThing, newThing);
+                // The update can have removed references. The ones that stay are resolved again below.
+                releaseResolvedValues(oldThing);
                 if (thingHandler != null) {
                     if (ThingHandlerHelper.isHandlerInitialized(newThing)
                             || newThing.getStatus() == ThingStatus.INITIALIZING) {
@@ -544,6 +549,8 @@ public class ThingManagerImpl implements ReadyTracker, ThingManager, ThingTracke
                         oldThing.getUID());
             }
             things.put(newThing.getUID(), newThing);
+            oldThing.getChannels().stream().map(Channel::getUID).filter(uid -> newThing.getChannel(uid) == null)
+                    .forEach(uid -> configurationResolver.release(uid.toString()));
         }
         return thingHandler;
     }
@@ -846,6 +853,53 @@ public class ThingManagerImpl implements ReadyTracker, ThingManager, ThingTracke
     }
 
     /**
+     * Called by the {@link ConfigurationResolver} when references that were resolved before have new values.
+     */
+    private void valuesChanged(Set<String> targetUIDs) {
+        for (Thing thing : things.values()) {
+            if (targetUIDs.contains(thing.getUID().toString()) || thing.getChannels().stream()
+                    .anyMatch(channel -> targetUIDs.contains(channel.getUID().toString()))) {
+                scheduler.execute(() -> restartWithNewValues(thing.getUID()));
+            }
+        }
+    }
+
+    /**
+     * Gives the new values of its references to a Thing. Its handler is replaced, as when a user disables and enables
+     * the Thing, because the configuration did not change and a handler can keep the values that it resolved before.
+     */
+    private void restartWithNewValues(ThingUID thingUID) {
+        Lock lock = getLockForThing(thingUID);
+        lock.lock();
+        try {
+            Thing thing = things.get(thingUID);
+            if (thing == null || !isHandlerRegistered(thing) || thing.getStatus() == ThingStatus.REMOVING
+                    || thing.getStatus() == ThingStatus.REMOVED) {
+                return;
+            }
+            ThingHandler thingHandler = thing.getHandler();
+            ThingHandlerFactory thingHandlerFactory = findThingHandlerFactory(thing.getThingTypeUID());
+            if (thingHandler == null || thingHandlerFactory == null) {
+                return;
+            }
+            if (pendingResolutions.containsKey(thingUID)) {
+                retryPendingResolution(thingUID);
+                return;
+            }
+            logger.debug("Restarting thing '{}', because a value in its configuration changed", thingUID);
+            unregisterAndDisposeHandler(thingHandlerFactory, thing, thingHandler);
+            registerAndInitializeHandler(thing, thingHandlerFactory);
+        } finally {
+            lock.unlock();
+        }
+    }
+
+    private void releaseResolvedValues(Thing thing) {
+        configurationResolver.release(thing.getUID().toString());
+        thing.getChannels().forEach(channel -> configurationResolver.release(channel.getUID().toString()));
+    }
+
+    /**
      * Returns the delay of the scheduled retry of a Thing that waits for its variable references.
      */
     @Nullable
@@ -1065,6 +1119,7 @@ public class ThingManagerImpl implements ReadyTracker, ThingManager, ThingTracke
         setThingStatus(thing, buildStatusInfo(ThingStatus.UNINITIALIZED, detail));
         thingHandlers.remove(thing.getUID());
         cancelPendingResolution(thing.getUID());
+        releaseResolvedValues(thing);
         synchronized (thingHandlersByFactory) {
             final Set<ThingHandler> thingHandlers = thingHandlersByFactory.get(thingHandlerFactory);
             if (thingHandlers != null) {
