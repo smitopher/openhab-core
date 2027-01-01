@@ -22,10 +22,12 @@ import static org.openhab.core.library.unit.MetricPrefix.CENTI;
 
 import java.lang.reflect.InvocationTargetException;
 import java.math.BigDecimal;
+import java.math.RoundingMode;
 import java.text.DecimalFormatSymbols;
 import java.time.Duration;
 import java.util.List;
 import java.util.Locale;
+import java.util.Objects;
 import java.util.stream.Stream;
 
 import javax.measure.Unit;
@@ -445,6 +447,22 @@ public class QuantityTypeTest {
         assertThat(millis.format("%1$tT.%1$tL"), is("00:01:20.000"));
         assertThat(seconds.format("%1$tss and %1$tSs"), is("80s and 80s"));
         assertThat(seconds.format("%1$tSs and %1$tMm"), is("20s and 01m"));
+    }
+
+    @Test
+    public void testFormatInsertsUnitSymbolAsText() {
+        char ds = new DecimalFormatSymbols().getDecimalSeparator();
+        String pattern = "%.1f " + UnitUtils.UNIT_PLACEHOLDER;
+
+        assertThat(new QuantityType<>("50 %").format(pattern), is("50" + ds + "0 %"));
+        assertThat(new QuantityType<>("50.5 %").format(pattern), is("50" + ds + "5 %"));
+        assertThat(new QuantityType<>("20 °C").format("%d " + UnitUtils.UNIT_PLACEHOLDER), is("20 °C"));
+        assertThat(new QuantityType<>("20 °C").format(UnitUtils.UNIT_PLACEHOLDER + " %1$d"), is("°C 20"));
+
+        // the symbol of this unit is %+5, which would be a format of its own
+        QuantityType<?> shifted = Objects.requireNonNull(new QuantityType<>("50 %").toUnit("one/100+5"));
+        assertThat(shifted.format("%.0f " + UnitUtils.UNIT_PLACEHOLDER + "f"),
+                is(shifted.toBigDecimal().toBigInteger() + " " + shifted.getUnit() + "f"));
     }
 
     @Test
@@ -919,5 +937,19 @@ public class QuantityTypeTest {
         assertThrows(IllegalArgumentException.class, () -> {
             temp3.compareTo(temp4);
         });
+    }
+
+    @Test
+    public void testImperialMassUnitsParsing() {
+        assertEquals(ImperialUnits.POUND, new QuantityType<>("1 lb").getUnit());
+        assertEquals(ImperialUnits.POUND, new QuantityType<>("1 lbs").getUnit());
+
+        QuantityType<?> sixteenOunces = new QuantityType<>("16 oz").toUnit(ImperialUnits.POUND);
+        assertNotNull(sixteenOunces);
+        assertEquals(0, BigDecimal.ONE.compareTo(sixteenOunces.toBigDecimal().setScale(6, RoundingMode.HALF_UP)));
+
+        QuantityType<?> pounds = new QuantityType<>("34374 kg").toUnit(ImperialUnits.POUND);
+        assertNotNull(pounds);
+        assertEquals(pounds, new QuantityType<>(pounds.toString()));
     }
 }

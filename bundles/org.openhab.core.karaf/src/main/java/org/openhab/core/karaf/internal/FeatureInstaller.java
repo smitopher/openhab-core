@@ -150,7 +150,8 @@ public class FeatureInstaller implements ConfigurationListener {
         }
     }
 
-    private void syncConfiguration() {
+    // package-private for testing, the scheduled job only runs once a minute
+    void syncConfiguration() {
         logger.debug("Running scheduled sync job");
         try {
             Dictionary<String, Object> cfg = configurationAdmin.getConfiguration(ADDONS_PID).getProperties();
@@ -404,6 +405,7 @@ public class FeatureInstaller implements ConfigurationListener {
             if (configValue instanceof String addonString) {
                 try {
                     Feature[] features = featuresService.listInstalledFeatures();
+                    Feature[] requiredFeatures = featuresService.listRequiredFeatures();
                     String typePrefix = PREFIX + type + "-";
                     Set<String> configFeatureNames = Arrays.stream(addonString.split(",")) //
                             .map(String::strip) //
@@ -414,7 +416,9 @@ public class FeatureInstaller implements ConfigurationListener {
                     for (String name : configFeatureNames) {
                         if (featuresService.getFeature(name) != null) {
                             targetAddons.add(name);
-                            if (!anyMatchingFeature(features, withName(name))) {
+                            // Karaf also lists features as installed that only another add-on depends on, and
+                            // removes them together with that add-on; installing them makes them stay
+                            if (!anyMatchingFeature(requiredFeatures, withName(name))) {
                                 installAddons.add(name);
                             }
                         } else {
@@ -428,6 +432,7 @@ public class FeatureInstaller implements ConfigurationListener {
                             .filter(name -> anyMatchingFeature(features, withName(name))).forEach(currentAddons::add);
                 } catch (Exception e) {
                     logger.error("Failed retrieving features: {}", e.getMessage(), debugException(e));
+                    configMapCache = null; // make sure we retry the installation
                 }
             }
         }
@@ -455,6 +460,7 @@ public class FeatureInstaller implements ConfigurationListener {
                     .collect(Collectors.toSet());
         } catch (Exception e) {
             logger.error("Failed retrieving features: {}", e.getMessage(), debugException(e));
+            configMapCache = null; // make sure we retry the uninstallation
             return Set.of();
         }
     }
@@ -563,15 +569,23 @@ public class FeatureInstaller implements ConfigurationListener {
     }
 
     private void uninstallFeature(String name) {
+        Feature[] features;
         try {
-            Feature[] features = featuresService.listInstalledFeatures();
-            if (anyMatchingFeature(features, withName(name))) {
+            features = featuresService.listInstalledFeatures();
+        } catch (Exception e) {
+            logger.error("Failed retrieving features: {}", e.getMessage(), debugException(e));
+            configMapCache = null; // make sure we retry the uninstallation
+            return;
+        }
+        // no retry if uninstalling fails: Karaf refuses features that only another add-on depends on
+        if (anyMatchingFeature(features, withName(name))) {
+            try {
                 featuresService.uninstallFeature(name);
                 logger.debug("Uninstalled '{}'", name);
                 postUninstalledEvent(name);
+            } catch (Exception e) {
+                logger.debug("Failed uninstalling '{}': {}", name, e.getMessage());
             }
-        } catch (Exception e) {
-            logger.debug("Failed uninstalling '{}': {}", name, e.getMessage());
         }
     }
 
