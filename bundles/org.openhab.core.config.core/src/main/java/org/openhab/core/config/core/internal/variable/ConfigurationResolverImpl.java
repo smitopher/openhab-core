@@ -60,6 +60,7 @@ public class ConfigurationResolverImpl implements ConfigurationResolver {
 
     private final Map<String, List<RegisteredResolver>> resolvers = new HashMap<>();
     private final Set<Consumer<String>> listeners = new CopyOnWriteArraySet<>();
+    private final Set<Consumer<Set<String>>> valueListeners = new CopyOnWriteArraySet<>();
     // DS can run the unbind or the update of a service while its bind is still running. These hold, by service ID,
     // the unbinds and the rankings of updates that found no entry. Guarded by the lock on resolvers.
     private final Set<Long> unboundBeforeBind = new HashSet<>();
@@ -71,7 +72,8 @@ public class ConfigurationResolverImpl implements ConfigurationResolver {
      * A registration is identified by its service ID, so no add-on code runs while the lock on {@link #resolvers} is
      * held.
      */
-    private record RegisteredResolver(VariableResolver resolver, int ranking, long serviceId, Runnable changeListener) {
+    private record RegisteredResolver(VariableResolver resolver, int ranking, long serviceId, Runnable changeListener,
+            Consumer<Set<String>> valueListener) {
     }
 
     @Reference(cardinality = ReferenceCardinality.MULTIPLE, policy = ReferencePolicy.DYNAMIC, policyOption = ReferencePolicyOption.GREEDY, updated = "updatedVariableResolver")
@@ -97,13 +99,20 @@ public class ConfigurationResolverImpl implements ConfigurationResolver {
                 notifyListeners(namespace);
             }
         };
+        Consumer<Set<String>> valueListener = targetUIDs -> {
+            RegisteredResolver active = getActiveEntry(namespace);
+            if (active != null && active.serviceId() == id) {
+                notifyValueListeners(namespace, targetUIDs);
+            }
+        };
         try {
             resolver.addChangeListener(changeListener);
+            resolver.addValueListener(valueListener);
         } catch (RuntimeException e) {
             // The resolver may have stored the listener before it failed. A later unbind does not remove it, because
             // the registration is ignored.
             try {
-                resolver.removeChangeListener(changeListener);
+                removeListeners(resolver, changeListener, valueListener);
             } catch (RuntimeException removeFailure) {
                 // addSuppressed refuses the exception itself. Throwable does not override equals, so this compares
                 // the instances.
@@ -121,7 +130,8 @@ public class ConfigurationResolverImpl implements ConfigurationResolver {
             Integer updatedRanking = updatedBeforeBind.remove(serviceId);
             if (!unbound) {
                 RegisteredResolver registered = new RegisteredResolver(resolver,
-                        updatedRanking != null ? updatedRanking : ranking(properties), id, changeListener);
+                        updatedRanking != null ? updatedRanking : ranking(properties), id, changeListener,
+                        valueListener);
                 List<RegisteredResolver> candidates = resolvers.get(namespace);
                 if (candidates == null) {
                     candidates = new ArrayList<>();
@@ -133,7 +143,7 @@ public class ConfigurationResolverImpl implements ConfigurationResolver {
             }
         }
         if (unbound) {
-            resolver.removeChangeListener(changeListener);
+            removeListeners(resolver, changeListener, valueListener);
         }
         if (activeChanged) {
             notifyListeners(namespace);
@@ -156,7 +166,7 @@ public class ConfigurationResolverImpl implements ConfigurationResolver {
                 RegisteredResolver current = candidates.get(position.getValue());
                 long previousActive = candidates.getFirst().serviceId();
                 candidates.set(position.getValue(), new RegisteredResolver(resolver, ranking(properties),
-                        current.serviceId(), current.changeListener()));
+                        current.serviceId(), current.changeListener(), current.valueListener()));
                 activeChanged = sortAndCheckActiveChanged(namespace, candidates, previousActive, serviceId);
             } else if (!ignoredAtBind.contains(serviceId)) {
                 updatedBeforeBind.put(serviceId, ranking(properties));
@@ -200,7 +210,16 @@ public class ConfigurationResolverImpl implements ConfigurationResolver {
             if (activeChanged) {
                 notifyListeners(namespace);
             }
-            resolver.removeChangeListener(removed.changeListener());
+            removeListeners(resolver, removed.changeListener(), removed.valueListener());
+        }
+    }
+
+    private static void removeListeners(VariableResolver resolver, Runnable changeListener,
+            Consumer<Set<String>> valueListener) {
+        try {
+            resolver.removeChangeListener(changeListener);
+        } finally {
+            resolver.removeValueListener(valueListener);
         }
     }
 
@@ -280,6 +299,33 @@ public class ConfigurationResolverImpl implements ConfigurationResolver {
     @Override
     public void removeChangeListener(Consumer<String> listener) {
         listeners.remove(listener);
+    }
+
+    @Override
+    public void addValueListener(Consumer<Set<String>> listener) {
+        valueListeners.add(listener);
+    }
+
+    @Override
+    public void removeValueListener(Consumer<Set<String>> listener) {
+        valueListeners.remove(listener);
+    }
+
+    @Override
+    public void release(String targetUID) {
+        List<RegisteredResolver> registered;
+        synchronized (resolvers) {
+            // also the ones that are not active, because they can have resolved a value while they were
+            registered = resolvers.values().stream().flatMap(List::stream).toList();
+        }
+        for (RegisteredResolver entry : registered) {
+            try {
+                entry.resolver().release(targetUID);
+            } catch (RuntimeException e) {
+                logger.warn("Variable resolver '{}' failed to release '{}' with {}",
+                        entry.resolver().getClass().getName(), targetUID, e.getClass().getName());
+            }
+        }
     }
 
     private @Nullable Object resolveValue(@Nullable Object value, VariableContext context) {
@@ -368,6 +414,17 @@ public class ConfigurationResolverImpl implements ConfigurationResolver {
             } catch (RuntimeException e) {
                 // The exception is not logged, because its message can contain a value from a re-resolved configuration
                 logger.warn("Variable change listener failed for namespace '{}' with {}", namespace,
+                        e.getClass().getName());
+            }
+        }
+    }
+
+    private void notifyValueListeners(String namespace, Set<String> targetUIDs) {
+        for (Consumer<Set<String>> listener : valueListeners) {
+            try {
+                listener.accept(targetUIDs);
+            } catch (RuntimeException e) {
+                logger.warn("Variable value listener failed for namespace '{}' with {}", namespace,
                         e.getClass().getName());
             }
         }

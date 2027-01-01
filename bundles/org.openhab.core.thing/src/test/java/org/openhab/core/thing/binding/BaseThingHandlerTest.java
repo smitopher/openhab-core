@@ -15,8 +15,10 @@ package org.openhab.core.thing.binding;
 import static org.junit.jupiter.api.Assertions.*;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyMap;
+import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.*;
 
+import java.math.BigDecimal;
 import java.util.List;
 import java.util.Map;
 
@@ -32,6 +34,8 @@ import org.openhab.core.config.core.ConfigUtil;
 import org.openhab.core.config.core.Configuration;
 import org.openhab.core.config.core.validation.ConfigValidationException;
 import org.openhab.core.config.core.validation.ConfigValidationMessage;
+import org.openhab.core.config.core.variable.VariableResolutionException;
+import org.openhab.core.config.core.variable.VariableResolutionException.Reason;
 import org.openhab.core.thing.Channel;
 import org.openhab.core.thing.ChannelUID;
 import org.openhab.core.thing.Thing;
@@ -46,6 +50,7 @@ import org.openhab.core.types.Command;
 import org.osgi.framework.Bundle;
 import org.slf4j.LoggerFactory;
 
+import ch.qos.logback.classic.Level;
 import ch.qos.logback.classic.Logger;
 import ch.qos.logback.classic.spi.ILoggingEvent;
 import ch.qos.logback.core.read.ListAppender;
@@ -55,6 +60,7 @@ import ch.qos.logback.core.read.ListAppender;
  *
  * @author Florian Hotze - Initial contribution
  * @author Christopher Smith - Tests that configuration logs show keys only
+ * @author Christopher Smith - Tests for resolution through the framework
  */
 @Execution(ExecutionMode.SAME_THREAD)
 @ResourceLock(value = "org.openhab.core.config.core.ConfigUtil", mode = ResourceAccessMode.READ_WRITE)
@@ -77,8 +83,11 @@ class BaseThingHandlerTest {
         public void handleCommand(ChannelUID channelUID, Command command) {
         }
 
+        private int initializeCount;
+
         @Override
         public void initialize() {
+            initializeCount++;
         }
 
         public void replaceThing(Thing thing) {
@@ -353,5 +362,230 @@ class BaseThingHandlerTest {
 
         verify(callback).statusUpdated(handler.getThing(),
                 new ThingStatusInfo(ThingStatus.ONLINE, ThingStatusDetail.NONE, "legacy description"));
+    }
+
+    private TestThingHandler handlerWith(Map<String, Object> configuration) {
+        Thing thing = ThingBuilder.create(THING_TYPE_UID, THING_UID.getId())
+                .withConfiguration(new Configuration(configuration)).build();
+        TestThingHandler subject = new TestThingHandler(thing);
+        subject.setCallback(callback);
+        return subject;
+    }
+
+    private static VariableResolutionException unavailable(String namespace, String expression) {
+        return new VariableResolutionException(Reason.UNAVAILABLE, namespace, expression);
+    }
+
+    @Test
+    public void testGetConfigResolvesThroughCallback() {
+        TestThingHandler subject = handlerWith(Map.of("token", "${SECRET:token}", "port", "${ENV:PORT}"));
+        when(callback.resolveConfiguration(eq(subject.getThing()), any(Configuration.class)))
+                .thenReturn(new Configuration(Map.of("token", "resolved-token", "port", new BigDecimal(8080))));
+
+        assertEquals("resolved-token", subject.getConfig().get("token"));
+        assertEquals(new BigDecimal(8080), subject.getConfig().get("port"));
+        assertEquals("${SECRET:token}", subject.getThing().getConfiguration().get("token"));
+        // the resolved configuration is cached
+        verify(callback, times(1)).resolveConfiguration(any(Thing.class), any(Configuration.class));
+    }
+
+    @Test
+    public void testGetConfigIsResolvedAgainAfterDirectThingAssignment() {
+        TestThingHandler subject = handlerWith(Map.of("token", "${SECRET:token}"));
+        when(callback.resolveConfiguration(any(Thing.class), any(Configuration.class)))
+                .thenReturn(new Configuration(Map.of("token", "first")));
+        assertEquals("first", subject.getConfig().get("token"));
+
+        // some add-ons assign the field in thingUpdated() instead of calling setThing()
+        subject.thing = subject.editThing().withConfiguration(new Configuration(Map.of("token", "${SECRET:other}")))
+                .build();
+        when(callback.resolveConfiguration(any(Thing.class), any(Configuration.class)))
+                .thenReturn(new Configuration(Map.of("token", "second")));
+
+        assertEquals("second", subject.getConfig().get("token"));
+    }
+
+    @Test
+    public void testGetConfigWithoutReferencesDoesNotCallCallback() {
+        TestThingHandler subject = handlerWith(Map.of("host", "example.org"));
+
+        assertEquals("example.org", subject.getConfig().get("host"));
+        verifyNoInteractions(callback);
+    }
+
+    @Test
+    public void testGetConfigThrowsWhenSecretCannotBeResolved() {
+        TestThingHandler subject = handlerWith(Map.of("token", "${SECRET:token}"));
+        when(callback.resolveConfiguration(any(Thing.class), any(Configuration.class)))
+                .thenThrow(unavailable("SECRET", "token"));
+
+        assertThrows(VariableResolutionException.class, subject::getConfig);
+        // the failure is not cached, so a later call can succeed
+        reset(callback);
+        when(callback.resolveConfiguration(any(Thing.class), any(Configuration.class)))
+                .thenReturn(new Configuration(Map.of("token", "resolved-token")));
+        assertEquals("resolved-token", subject.getConfig().get("token"));
+    }
+
+    @Test
+    public void testGetConfigThrowsWhenResolvedValueIsInvalid() {
+        TestThingHandler subject = handlerWith(Map.of("token", "${SECRET:token}"));
+        when(callback.resolveConfiguration(any(Thing.class), any(Configuration.class)))
+                .thenThrow(validationExceptionWithValue());
+
+        assertThrows(ConfigValidationException.class, subject::getConfig);
+    }
+
+    @Test
+    public void testGetConfigKeepsRawConfigWhenOnlyEnvFails() {
+        TestThingHandler subject = handlerWith(Map.of("p1", "${ENV:MISSING}", "p2", PLAIN_VALUE));
+        when(callback.resolveConfiguration(any(Thing.class), any(Configuration.class)))
+                .thenThrow(unavailable("ENV", "MISSING"));
+
+        assertEquals("${ENV:MISSING}", subject.getConfig().get("p1"));
+        assertLoggedKeysWithoutValues();
+    }
+
+    @Test
+    public void testGetConfigWarnsOncePerConfigurationWhenEnvFails() {
+        TestThingHandler subject = handlerWith(Map.of("p1", "${ENV:MISSING}"));
+        when(callback.resolveConfiguration(any(Thing.class), any(Configuration.class)))
+                .thenThrow(unavailable("ENV", "MISSING"));
+
+        subject.getConfig();
+        subject.getConfig();
+        assertEquals(1, warnings());
+
+        subject.thing = subject.editThing().withConfiguration(new Configuration(Map.of("p1", "${ENV:OTHER}"))).build();
+        subject.getConfig();
+        assertEquals(2, warnings());
+    }
+
+    private long warnings() {
+        return logAppender.list.stream().filter(event -> event.getLevel() == Level.WARN).count();
+    }
+
+    @Test
+    public void testGetConfigThrowsWhenEnvFailsNextToSecret() {
+        TestThingHandler subject = handlerWith(Map.of("p1", "${ENV:MISSING}", "token", "${SECRET:token}"));
+        when(callback.resolveConfiguration(any(Thing.class), any(Configuration.class)))
+                .thenThrow(unavailable("ENV", "MISSING"));
+
+        assertThrows(VariableResolutionException.class, subject::getConfig);
+    }
+
+    @Test
+    public void testGetConfigWithoutCallbackRejectsSecret() {
+        Thing thing = ThingBuilder.create(THING_TYPE_UID, THING_UID.getId())
+                .withConfiguration(new Configuration(Map.of("token", "${SECRET:token}"))).build();
+        TestThingHandler subject = new TestThingHandler(thing);
+
+        VariableResolutionException exception = assertThrows(VariableResolutionException.class, subject::getConfig);
+        assertEquals(Reason.NO_RESOLVER, exception.getReason());
+    }
+
+    @Test
+    public void testUpdateConfigurationKeepsReferenceWhenSecretIsUnavailable() {
+        TestThingHandler subject = handlerWith(Map.of("host", "example.org"));
+        when(callback.resolveConfiguration(any(Thing.class), any(Configuration.class)))
+                .thenThrow(unavailable("SECRET", "token"));
+
+        subject.updateConfiguration(new Configuration(Map.of("host", "example.org", "token", "${SECRET:token}")));
+
+        verify(callback).thingUpdated(subject.getThing());
+        assertEquals("${SECRET:token}", subject.getThing().getConfiguration().get("token"));
+        assertThrows(VariableResolutionException.class, subject::getConfig);
+    }
+
+    @Test
+    public void testUpdateConfigurationBlockedWhenEnvFails() {
+        TestThingHandler subject = handlerWith(Map.of("host", "example.org"));
+        when(callback.resolveConfiguration(any(Thing.class), any(Configuration.class)))
+                .thenThrow(unavailable("ENV", "MISSING"));
+
+        subject.updateConfiguration(new Configuration(Map.of("host", "${ENV:MISSING}")));
+
+        verify(callback, never()).thingUpdated(any());
+        assertEquals("example.org", subject.getThing().getConfiguration().get("host"));
+    }
+
+    @Test
+    public void testUpdateConfigurationWhileOldSecretIsUnavailable() {
+        TestThingHandler subject = handlerWith(Map.of("token", "${SECRET:token}"));
+        when(callback.resolveConfiguration(any(Thing.class), any(Configuration.class)))
+                .thenThrow(unavailable("SECRET", "token"));
+
+        subject.updateConfiguration(new Configuration(Map.of("host", "example.org")));
+
+        verify(callback).thingUpdated(subject.getThing());
+        assertEquals("example.org", subject.getConfig().get("host"));
+    }
+
+    @Test
+    public void testHandleConfigurationUpdateRejectsInvalidResolvedValue() {
+        TestThingHandler subject = handlerWith(Map.of("host", "example.org"));
+        when(callback.resolveConfiguration(any(Thing.class), any(Configuration.class)))
+                .thenThrow(validationExceptionWithValue());
+
+        assertThrows(ConfigValidationException.class,
+                () -> subject.handleConfigurationUpdate(Map.of("token", "${SECRET:token}")));
+        verify(callback, never()).thingUpdated(any());
+        verify(callback, never()).validateConfigurationParameters(any(Thing.class), anyMap());
+    }
+
+    @Test
+    public void testHandleConfigurationUpdateAcceptsUnavailableSecret() {
+        TestThingHandler subject = handlerWith(Map.of("host", "example.org"));
+        when(callback.resolveConfiguration(any(Thing.class), any(Configuration.class)))
+                .thenThrow(unavailable("SECRET", "token"));
+
+        subject.handleConfigurationUpdate(Map.of("token", "${SECRET:token}"));
+
+        verify(callback).thingUpdated(subject.getThing());
+        assertEquals("${SECRET:token}", subject.getThing().getConfiguration().get("token"));
+    }
+
+    @Test
+    public void testHandleConfigurationUpdateHandsOverUnresolvableConfiguration() {
+        TestThingHandler subject = handlerWith(Map.of("host", "example.org"));
+        subject.getThing().setStatusInfo(new ThingStatusInfo(ThingStatus.ONLINE, ThingStatusDetail.NONE, null));
+        when(callback.resolveConfiguration(any(Thing.class), any(Configuration.class)))
+                .thenThrow(unavailable("SECRET", "token"));
+
+        subject.handleConfigurationUpdate(Map.of("token", "${SECRET:token}"));
+
+        verify(callback).configurationUnresolvable(subject.getThing());
+        assertEquals(0, subject.initializeCount);
+        assertEquals("${SECRET:token}", subject.getThing().getConfiguration().get("token"));
+    }
+
+    @Test
+    public void testHandleConfigurationUpdateReinitializesWithResolvableConfiguration() {
+        TestThingHandler subject = handlerWith(Map.of("host", "example.org"));
+        subject.getThing().setStatusInfo(new ThingStatusInfo(ThingStatus.ONLINE, ThingStatusDetail.NONE, null));
+        when(callback.resolveConfiguration(any(Thing.class), any(Configuration.class)))
+                .thenReturn(new Configuration(Map.of("host", "example.org", "token", "resolved-token")));
+
+        subject.handleConfigurationUpdate(Map.of("token", "${SECRET:token}"));
+
+        verify(callback, never()).configurationUnresolvable(any());
+        assertEquals(1, subject.initializeCount);
+    }
+
+    @Test
+    public void testUpdateThingResolvesChannelReferences() {
+        TestThingHandler subject = handlerWith(Map.of("host", "example.org"));
+        Channel channel = ChannelBuilder.create(new ChannelUID(THING_UID, "channel"))
+                .withConfiguration(new Configuration(Map.of("key", "${SECRET:key}"))).build();
+        Thing newThing = ThingBuilder.create(THING_TYPE_UID, THING_UID.getId())
+                .withConfiguration(new Configuration(Map.of("host", "example.org"))).withChannel(channel).build();
+        when(callback.resolveConfiguration(any(Channel.class), any(Configuration.class)))
+                .thenReturn(new Configuration(Map.of("key", "resolved-key")));
+
+        subject.updateThing(newThing);
+
+        verify(callback).resolveConfiguration(channel, channel.getConfiguration());
+        verify(callback, never()).validateConfigurationParameters(any(Channel.class), anyMap());
+        verify(callback).thingUpdated(newThing);
     }
 }

@@ -27,6 +27,7 @@ import org.openhab.core.config.core.Configuration;
  *
  * @author Thomas Höfer - Initial contribution
  * @author Chris Jackson - Handle checks on multiple selection parameters
+ * @author Christopher Smith - Validate configuration that holds variable references
  */
 @NonNullByDefault
 public interface ConfigDescriptionValidator {
@@ -42,4 +43,26 @@ public interface ConfigDescriptionValidator {
      * @throws NullPointerException if given config description URI or configuration parameters are null
      */
     void validate(Map<String, Object> configurationParameters, URI configDescriptionURI);
+
+    /**
+     * Validates configuration parameters that can still hold variable references such as
+     * <code>${SECRET:name}</code>, for example the stored configuration of a Thing.
+     * <p>
+     * A value that is one reference and nothing else is only checked for presence. Its type, range, pattern and
+     * options are known only after resolution, so the caller must validate the resolved configuration with
+     * {@link #validate(Map, URI)}. A value that holds a reference among other text is validated as it is.
+     * <p>
+     * The default implementation calls {@link #validate(Map, URI)}, so it rejects references where they do not match
+     * the parameter type.
+     *
+     * @param configurationParameters the configuration parameters to be validated
+     * @param configDescriptionURI the URI of the configuration description against which the configuration parameters
+     *            are to be validated
+     * @throws ConfigValidationException if one or more configuration parameters do not match with the configuration
+     *             description having the given URI
+     * @throws NullPointerException if given config description URI or configuration parameters are null
+     */
+    default void validateUnresolved(Map<String, Object> configurationParameters, URI configDescriptionURI) {
+        validate(configurationParameters, configDescriptionURI);
+    }
 }
