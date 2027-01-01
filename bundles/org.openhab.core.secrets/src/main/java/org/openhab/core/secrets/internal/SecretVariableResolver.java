@@ -12,6 +12,9 @@
  */
 package org.openhab.core.secrets.internal;
 
+import java.util.Set;
+import java.util.function.Consumer;
+
 import org.eclipse.jdt.annotation.NonNullByDefault;
 import org.openhab.core.config.core.variable.VariableContext;
 import org.openhab.core.config.core.variable.VariableResolutionException;
@@ -55,5 +58,20 @@ public class SecretVariableResolver implements VariableResolver {
     @Override
     public void removeChangeListener(Runnable listener) {
         secretService.removeListener(SecretServiceImpl.SECRET_NAMESPACE, listener);
+    }
+
+    @Override
+    public void addValueListener(Consumer<Set<String>> listener) {
+        secretService.addValueListener(listener);
+    }
+
+    @Override
+    public void removeValueListener(Consumer<Set<String>> listener) {
+        secretService.removeValueListener(listener);
+    }
+
+    @Override
+    public void release(String targetUID) {
+        secretService.release(targetUID);
     }
 }

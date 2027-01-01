@@ -12,6 +12,7 @@
  */
 package org.openhab.core.secrets;
 
+import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
 
@@ -33,6 +34,20 @@ public interface SecretService {
      * @return the ids of the registered secret providers
      */
     Set<String> getSecretProviderIds();
+
+    /**
+     * Returns the shapes that the registered secret providers support.
+     *
+     * @return the shapes by provider id
+     */
+    Map<String, Set<SecretShape>> getSecretShapes();
+
+    /**
+     * Returns the shapes of secrets with a {@link SecretLease} that the registered secret providers support.
+     *
+     * @return the shapes by provider id. The set of a provider without leases is empty.
+     */
+    Map<String, Set<SecretShape>> getLeasedSecretShapes();
 
     /**
      * @return the ids of the registered encryption providers

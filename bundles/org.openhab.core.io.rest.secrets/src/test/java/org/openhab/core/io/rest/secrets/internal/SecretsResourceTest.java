@@ -18,6 +18,7 @@ import static org.mockito.Mockito.*;
 
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
 
@@ -41,6 +42,7 @@ import org.openhab.core.io.rest.secrets.EncryptionKeyDTO;
 import org.openhab.core.io.rest.secrets.EncryptionKeyRequestDTO;
 import org.openhab.core.io.rest.secrets.PlatformHardwareDTO;
 import org.openhab.core.io.rest.secrets.RecoveryKeyDTO;
+import org.openhab.core.io.rest.secrets.SecretShapesDTO;
 import org.openhab.core.io.rest.secrets.SecretStoreUserRequestDTO;
 import org.openhab.core.io.rest.secrets.SecretsStatusDTO;
 import org.openhab.core.secrets.EncryptionKeyException;
@@ -51,6 +53,7 @@ import org.openhab.core.secrets.PlatformHardwareDetector;
 import org.openhab.core.secrets.PlatformSecureStorage;
 import org.openhab.core.secrets.SecretProviderException;
 import org.openhab.core.secrets.SecretService;
+import org.openhab.core.secrets.SecretShape;
 import org.openhab.core.secrets.SecretStoreUserManager;
 
 import jakarta.annotation.security.RolesAllowed;
@@ -95,6 +98,9 @@ public class SecretsResourceTest {
     @Test
     public void statusNamesTheProvidersAndTheBackend() {
         when(secretService.getSecretProviderIds()).thenReturn(Set.of("openbao"));
+        when(secretService.getSecretShapes()).thenReturn(
+                Map.of("openbao", Set.of(SecretShape.LOGIN, SecretShape.VALUE), "file", Set.of(SecretShape.VALUE)));
+        when(secretService.getLeasedSecretShapes()).thenReturn(Map.of("openbao", Set.of(SecretShape.LOGIN)));
         when(secretService.getDefaultSecretProviderId()).thenReturn(Optional.of("openbao"));
         when(secretService.getEncryptionProviderIds()).thenReturn(Set.of("openbao", "openhab"));
         when(secretService.getDefaultEncryptionProviderId()).thenReturn(Optional.of("openhab"));
@@ -108,12 +114,18 @@ public class SecretsResourceTest {
         when(httpRequest.isSecure()).thenReturn(true);
         addKeyManager();
 
-        assertEquals(new SecretsStatusDTO(List.of("openbao"), "openbao", List.of("openbao", "openhab"), "openhab", true,
-                "software",
-                List.of(new PlatformHardwareDTO("secure-enclave", "ready", null, null),
-                        new PlatformHardwareDTO("usb-token", "needs-setup", "YubiKey", "container-pcscd")),
-                List.of(new EncryptionKeyDTO("openhab", "b5cf0504", true, true, null, null, true, false, "file", "w")),
-                true, 8443), resource.getStatus(httpRequest).getEntity());
+        assertEquals(
+                new SecretsStatusDTO(List.of("openbao"), "openbao", List.of("openbao", "openhab"), "openhab", true,
+                        "software",
+                        List.of(new PlatformHardwareDTO("secure-enclave", "ready", null,
+                                null),
+                                new PlatformHardwareDTO("usb-token", "needs-setup", "YubiKey", "container-pcscd")),
+                        List.of(new EncryptionKeyDTO("openhab", "b5cf0504", true, true, null, null, true, false, "file",
+                                "w")),
+                        true, 8443,
+                        List.of(new SecretShapesDTO("file", List.of("value"), List.of()),
+                                new SecretShapesDTO("openbao", List.of("value", "login"), List.of("login")))),
+                resource.getStatus(httpRequest).getEntity());
     }
 
     @Test
@@ -123,9 +135,8 @@ public class SecretsResourceTest {
         when(secretService.getDefaultEncryptionProviderId()).thenReturn(Optional.empty());
         when(secretService.isPasswordEncryptionEnabled()).thenReturn(Optional.empty());
 
-        assertEquals(
-                new SecretsStatusDTO(List.of(), null, List.of(), null, null, null, List.of(), List.of(), false, 8443),
-                resource.getStatus(httpRequest).getEntity());
+        assertEquals(new SecretsStatusDTO(List.of(), null, List.of(), null, null, null, List.of(), List.of(), false,
+                8443, List.of()), resource.getStatus(httpRequest).getEntity());
     }
 
     @Test

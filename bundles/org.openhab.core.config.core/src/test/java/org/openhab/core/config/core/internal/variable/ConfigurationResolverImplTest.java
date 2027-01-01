@@ -21,6 +21,7 @@ import java.util.HashMap;
 import java.util.IdentityHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.function.Consumer;
 
@@ -62,6 +63,8 @@ public class ConfigurationResolverImplTest {
         private final Map<String, String> values;
         private final List<VariableContext> contexts = new ArrayList<>();
         private final List<Runnable> changeListeners = new CopyOnWriteArrayList<>();
+        private final List<Consumer<Set<String>>> valueListeners = new CopyOnWriteArrayList<>();
+        private final List<String> released = new CopyOnWriteArrayList<>();
 
         MapResolver(String namespace, Map<String, String> values) {
             this.namespace = namespace;
@@ -91,6 +94,25 @@ public class ConfigurationResolverImplTest {
         @Override
         public void removeChangeListener(Runnable listener) {
             changeListeners.remove(listener);
+        }
+
+        @Override
+        public void addValueListener(Consumer<Set<String>> listener) {
+            valueListeners.add(listener);
+        }
+
+        @Override
+        public void removeValueListener(Consumer<Set<String>> listener) {
+            valueListeners.remove(listener);
+        }
+
+        @Override
+        public void release(String targetUID) {
+            released.add(targetUID);
+        }
+
+        void fireValues(Set<String> targetUIDs) {
+            valueListeners.forEach(listener -> listener.accept(targetUIDs));
         }
 
         void fireChange() {
@@ -712,5 +734,49 @@ public class ConfigurationResolverImplTest {
         register("SECRET", Map.of());
 
         assertEquals(List.of(), notifications);
+    }
+
+    @Test
+    public void forwardsNewValuesOfTheActiveResolver() {
+        List<Set<String>> changed = new CopyOnWriteArrayList<>();
+        Consumer<Set<String>> valueListener = changed::add;
+        configurationResolver.addValueListener(valueListener);
+        MapResolver active = register("SECRET", Map.of());
+        MapResolver inactive = register("SECRET", Map.of(), -1);
+        notifications.clear();
+
+        active.fireValues(Set.of(TARGET));
+        inactive.fireValues(Set.of("binding:type:other"));
+
+        assertEquals(List.of(Set.of(TARGET)), changed);
+        // a waiting entity cannot resolve more than before
+        assertEquals(List.of(), notifications);
+
+        configurationResolver.removeValueListener(valueListener);
+        active.fireValues(Set.of(TARGET));
+        assertEquals(1, changed.size());
+
+        unregister(active);
+        unregister(inactive);
+        assertTrue(active.valueListeners.isEmpty());
+        assertTrue(inactive.valueListeners.isEmpty());
+    }
+
+    @Test
+    public void releaseReachesEveryResolver() {
+        MapResolver failing = new MapResolver("ENV", Map.of()) {
+            @Override
+            public void release(String targetUID) {
+                throw new IllegalStateException("broken");
+            }
+        };
+        configurationResolver.addVariableResolver(failing, properties(0));
+        MapResolver active = register("SECRET", Map.of());
+        MapResolver inactive = register("SECRET", Map.of(), -1);
+
+        configurationResolver.release(TARGET);
+
+        assertEquals(List.of(TARGET), active.released);
+        assertEquals(List.of(TARGET), inactive.released);
     }
 }

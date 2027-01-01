@@ -32,6 +32,7 @@ import org.eclipse.jdt.annotation.Nullable;
  * @param privateConnection <code>true</code> if this request came over HTTPS or from this host, so that the server
  *            accepts actions on a key
  * @param httpsPort the port of the server for HTTPS, or <code>null</code> if it has none
+ * @param secretShapes the shapes of the secrets that each secret provider supports
  *
  * @author Christopher Smith - Initial contribution
  */
@@ -39,5 +40,6 @@ import org.eclipse.jdt.annotation.Nullable;
 public record SecretsStatusDTO(List<String> secretProviders, @Nullable String defaultSecretProvider,
         List<String> encryptionProviders, @Nullable String defaultEncryptionProvider,
         @Nullable Boolean passwordEncryption, @Nullable String platformBackend, List<PlatformHardwareDTO> hardware,
-        List<EncryptionKeyDTO> encryptionKeys, boolean privateConnection, @Nullable Integer httpsPort) {
+        List<EncryptionKeyDTO> encryptionKeys, boolean privateConnection, @Nullable Integer httpsPort,
+        List<SecretShapesDTO> secretShapes) {
 }

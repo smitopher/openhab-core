@@ -21,13 +21,17 @@ import java.net.URI;
 import java.time.Duration;
 import java.util.List;
 import java.util.Map;
+import java.util.Objects;
+import java.util.Set;
 import java.util.function.Consumer;
 
 import org.eclipse.jdt.annotation.NonNullByDefault;
+import org.eclipse.jdt.annotation.Nullable;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.extension.ExtendWith;
 import org.mockito.ArgumentCaptor;
+import org.mockito.InOrder;
 import org.mockito.Mock;
 import org.mockito.junit.jupiter.MockitoExtension;
 import org.mockito.junit.jupiter.MockitoSettings;
@@ -52,6 +56,7 @@ import org.openhab.core.service.ReadyService;
 import org.openhab.core.storage.Storage;
 import org.openhab.core.storage.StorageService;
 import org.openhab.core.test.java.JavaTest;
+import org.openhab.core.thing.ChannelUID;
 import org.openhab.core.thing.Thing;
 import org.openhab.core.thing.ThingStatus;
 import org.openhab.core.thing.ThingStatusDetail;
@@ -60,6 +65,7 @@ import org.openhab.core.thing.ThingTypeUID;
 import org.openhab.core.thing.ThingUID;
 import org.openhab.core.thing.binding.ThingHandler;
 import org.openhab.core.thing.binding.ThingHandlerFactory;
+import org.openhab.core.thing.binding.builder.ChannelBuilder;
 import org.openhab.core.thing.binding.builder.ThingBuilder;
 import org.openhab.core.thing.i18n.ThingStatusInfoI18nLocalizationService;
 import org.openhab.core.thing.internal.ThingTracker.ThingTrackerEvent;
@@ -107,6 +113,8 @@ public class ThingManagerImplTest extends JavaTest {
     private @Mock @NonNullByDefault({}) TranslationProvider translationProviderMock;
     private @Mock @NonNullByDefault({}) BundleContext bundleContextMock;
     private @Mock @NonNullByDefault({}) ThingType thingTypeMock;
+
+    private @Nullable ThingHandlerFactory thingHandlerFactory;
 
     // This class is final so it cannot be mocked
     private final ThingStatusInfoI18nLocalizationService thingStatusInfoI18nLocalizationService = new ThingStatusInfoI18nLocalizationService();
@@ -516,6 +524,7 @@ public class ThingManagerImplTest extends JavaTest {
         ThingHandler handler = mock(ThingHandler.class);
         when(handler.getThing()).thenReturn(thing);
         ThingHandlerFactory factory = mock(ThingHandlerFactory.class);
+        thingHandlerFactory = factory;
         when(factory.supportsThingType(any())).thenReturn(true);
         when(factory.registerHandler(any())).thenReturn(handler);
         when(safeCallerMock.create(any(), any())).thenAnswer(invocation -> {
@@ -675,5 +684,88 @@ public class ThingManagerImplTest extends JavaTest {
 
         verify(configurationResolverMock).removeChangeListener(listener);
         assertNull(thingManager.getResolutionRetryDelay(PENDING_THING_UID));
+    }
+
+    @SuppressWarnings("unchecked")
+    private Consumer<Set<String>> valuesChangedListener() {
+        ArgumentCaptor<Consumer<Set<String>>> captor = ArgumentCaptor.forClass(Consumer.class);
+        verify(configurationResolverMock).addValueListener(captor.capture());
+        return captor.getValue();
+    }
+
+    private ThingHandler replaceHandlerOnNextRegistration(Thing thing) {
+        ThingHandler next = mock(ThingHandler.class);
+        when(next.getThing()).thenReturn(thing);
+        ThingHandlerFactory factory = Objects.requireNonNull(thingHandlerFactory);
+        when(factory.registerHandler(any())).thenReturn(next);
+        return next;
+    }
+
+    @Test
+    public void thingWithANewValueGetsANewHandler() {
+        when(configurationResolverMock.resolve(any(), any()))
+                .thenReturn(new Configuration(Map.of("token", "first-token")));
+        ThingManagerImpl thingManager = createThingManagerWithStorage();
+        Thing thing = thingWithReference("${SECRET:token}");
+        ThingHandler handler = addWithHandler(thingManager, thing);
+        ThingHandler next = replaceHandlerOnNextRegistration(thing);
+        Consumer<Set<String>> listener = valuesChangedListener();
+
+        listener.accept(Set.of("test:type:other", "test:type:thing:child"));
+        listener.accept(Set.of(PENDING_THING_UID.toString()));
+
+        verify(next, timeout(10000)).initialize();
+        verify(handler, times(1)).dispose();
+        verify(next, never()).dispose();
+        assertSame(next, thing.getHandler());
+    }
+
+    @Test
+    public void thingIsAffectedByANewValueOfItsChannel() {
+        ThingManagerImpl thingManager = createThingManagerWithStorage();
+        ChannelUID channelUID = new ChannelUID(PENDING_THING_UID, "channel");
+        Thing thing = ThingBuilder.create(new ThingTypeUID("test", "type"), THING_UID.getId())
+                .withChannel(ChannelBuilder.create(channelUID).build()).build();
+        ThingHandler handler = addWithHandler(thingManager, thing);
+        ThingHandler next = replaceHandlerOnNextRegistration(thing);
+
+        valuesChangedListener().accept(Set.of(channelUID.toString()));
+
+        verify(next, timeout(10000)).initialize();
+        verify(handler).dispose();
+    }
+
+    @Test
+    public void removedThingReleasesItsValues() {
+        when(configurationResolverMock.resolve(any(), any()))
+                .thenReturn(new Configuration(Map.of("token", "first-token")));
+        ThingManagerImpl thingManager = createThingManagerWithStorage();
+        Thing thing = thingWithReference("${SECRET:token}");
+        addWithHandler(thingManager, thing);
+        verify(configurationResolverMock, never()).release(any());
+
+        thingManager.thingRemoved(thing, ThingTrackerEvent.THING_REMOVED);
+
+        verify(configurationResolverMock).release(PENDING_THING_UID.toString());
+    }
+
+    @Test
+    public void updatedThingReleasesItsValuesBeforeItResolvesAgain() {
+        when(configurationResolverMock.resolve(any(), any()))
+                .thenReturn(new Configuration(Map.of("token", "first-token")));
+        ThingManagerImpl thingManager = createThingManagerWithStorage();
+        Thing thing = thingWithReference("${SECRET:token}");
+        ThingHandler handler = addWithHandler(thingManager, thing);
+        thing.setStatusInfo(new ThingStatusInfo(ThingStatus.ONLINE, ThingStatusDetail.NONE, null));
+        Thing updated = thingWithReference("${SECRET:other}");
+        updated.setStatusInfo(thing.getStatusInfo());
+
+        thingManager.thingUpdated(thing, updated, ThingTrackerEvent.THING_UPDATED);
+
+        verify(handler).thingUpdated(updated);
+        InOrder inOrder = inOrder(configurationResolverMock);
+        inOrder.verify(configurationResolverMock).resolve(thing.getConfiguration(), PENDING_THING_UID.toString());
+        inOrder.verify(configurationResolverMock).release(PENDING_THING_UID.toString());
+        inOrder.verify(configurationResolverMock).resolve(updated.getConfiguration(), PENDING_THING_UID.toString());
     }
 }

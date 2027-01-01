@@ -17,7 +17,8 @@ import org.eclipse.jdt.annotation.NonNullByDefault;
 /**
  * Encrypts values for <code>${ENCRYPTED:provider/ciphertext}</code> references and decrypts them.
  * <p>
- * Core has a built-in implementation with the id <code>local</code>. Secrets add-ons register other implementations as
+ * Core has a built-in implementation with the id <code>openhab</code>. Secrets add-ons register other implementations
+ * as
  * OSGi services.
  * <p>
  * The context binds a ciphertext to one configuration parameter. A ciphertext must decrypt only with the context that
@@ -42,19 +43,19 @@ public interface EncryptionProvider {
      *
      * @param plaintext the value. The caller clears the array after the call.
      * @param context the context, for example <code>&lt;Thing UID&gt;/&lt;parameter name&gt;</code>
-     * @return the ciphertext, without the provider id. It must not be empty and must not contain <code>}</code>.
+     * @return the ciphertext
      * @throws SecretProviderException if the provider is not available at the moment
      */
-    String encrypt(char[] plaintext, String context) throws SecretProviderException;
+    Ciphertext encrypt(char[] plaintext, String context) throws SecretProviderException;
 
     /**
      * Decrypts a value.
      *
-     * @param ciphertext the ciphertext, without the provider id
+     * @param ciphertext the ciphertext
      * @param context the context that was used to encrypt the value
      * @return the plaintext. The caller clears the array.
      * @throws DecryptionException if the ciphertext cannot be decrypted with this context
      * @throws SecretProviderException if the provider is not available at the moment
      */
-    char[] decrypt(String ciphertext, String context) throws SecretProviderException;
+    char[] decrypt(Ciphertext ciphertext, String context) throws SecretProviderException;
 }

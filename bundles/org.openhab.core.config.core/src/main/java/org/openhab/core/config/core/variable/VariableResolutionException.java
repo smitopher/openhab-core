@@ -40,6 +40,8 @@ public class VariableResolutionException extends IllegalArgumentException {
         NO_RESOLVER,
         /** The referenced variable does not exist. */
         NOT_FOUND,
+        /** The referenced secret exists, but it does not have the field. Without a field, it has several ones. */
+        NO_SUCH_FIELD,
         /** The backing store is not available at the moment. A later attempt can succeed. */
         UNAVAILABLE,
         /** The reference names no provider, and no default provider is set. */
