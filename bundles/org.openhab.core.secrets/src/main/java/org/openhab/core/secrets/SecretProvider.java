@@ -52,6 +52,17 @@ public interface SecretProvider {
     Set<SecretShape> getShapes();
 
     /**
+     * Returns the shapes that a secret with a {@link SecretLease} can have. Core keeps a secret with a lease in memory
+     * and renews it, so that all references to it get the same values. The set must not change while the service is
+     * registered.
+     *
+     * @return the supported shapes of secrets with a lease. It is empty if no secret of this store has a lease.
+     */
+    default Set<SecretShape> getLeasedShapes() {
+        return Set.of();
+    }
+
+    /**
      * Reads a secret.
      *
      * @param name the name of the secret, without the provider id and without a field
@@ -60,6 +71,30 @@ public interface SecretProvider {
      *             outage as a missing secret.
      */
     Optional<Secret> get(String name) throws SecretProviderException;
+
+    /**
+     * Extends a renewable lease of a secret that {@link #get(String)} returned.
+     *
+     * @param lease the lease, as this provider returned it last
+     * @return the lease with its new duration, which can be shorter than the first one. It is an empty
+     *         {@link Optional} if the lease ended or if the store does not extend it any more. Core then reads the
+     *         secret again.
+     * @throws SecretProviderException if the store is not available at the moment
+     */
+    default Optional<SecretLease> renew(SecretLease lease) throws SecretProviderException {
+        return Optional.empty();
+    }
+
+    /**
+     * Ends a lease before its time, because openHAB no longer uses the secret. Core does not repeat a failed call. Core
+     * cannot call this method after the service was unregistered, so a provider ends its open leases itself when it
+     * stops.
+     *
+     * @param lease the lease, as this provider returned it last
+     * @throws SecretProviderException if the store did not end the lease
+     */
+    default void release(SecretLease lease) throws SecretProviderException {
+    }
 
     /**
      * Lists the secrets in this store.

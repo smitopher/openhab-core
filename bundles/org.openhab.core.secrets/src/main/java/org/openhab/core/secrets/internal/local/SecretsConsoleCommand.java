@@ -15,7 +15,9 @@ package org.openhab.core.secrets.internal.local;
 import java.io.IOException;
 import java.util.Arrays;
 import java.util.List;
+import java.util.Map;
 import java.util.Optional;
+import java.util.Set;
 import java.util.TreeMap;
 import java.util.stream.Collectors;
 
@@ -99,9 +101,12 @@ public class SecretsConsoleCommand extends AbstractConsoleCommandExtension {
     }
 
     private void status(Console console) {
-        new TreeMap<>(secretService.getSecretShapes())
-                .forEach((provider, shapes) -> console.println("Secrets store: " + provider + ", shapes: "
-                        + shapes.stream().sorted().map(SecretShape::getId).collect(Collectors.joining(", "))));
+        Map<String, Set<SecretShape>> leased = secretService.getLeasedSecretShapes();
+        new TreeMap<>(secretService.getSecretShapes()).forEach((provider, shapes) -> {
+            Set<SecretShape> leasedShapes = leased.getOrDefault(provider, Set.of());
+            console.println("Secrets store: " + provider + ", shapes: " + ids(shapes)
+                    + (leasedShapes.isEmpty() ? "" : ", with a lease: " + ids(leasedShapes)));
+        });
         EncryptionKeyState state = manager.getKeyState();
         console.println("Master password: " + state.protection());
         if (state.warning() != null) {
@@ -212,5 +217,9 @@ public class SecretsConsoleCommand extends AbstractConsoleCommandExtension {
         console.println("Made the new key " + manager.getKeyState().keyId() + ". Run 'openhab:secrets " + RECOVERY
                 + "' and keep its recovery key offline. Then encrypt your values again now: a Thing that runs keeps its old"
                 + " value only until it restarts.");
+    }
+
+    private static String ids(Set<SecretShape> shapes) {
+        return shapes.stream().sorted().map(SecretShape::getId).collect(Collectors.joining(", "));
     }
 }

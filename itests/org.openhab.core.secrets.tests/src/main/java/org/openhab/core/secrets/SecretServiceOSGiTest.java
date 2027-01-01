@@ -14,12 +14,14 @@ package org.openhab.core.secrets;
 
 import static org.junit.jupiter.api.Assertions.*;
 
+import java.time.Duration;
 import java.util.Collection;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
 import java.util.concurrent.CopyOnWriteArrayList;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.function.Consumer;
 
 import org.eclipse.jdt.annotation.NonNullByDefault;
@@ -170,5 +172,58 @@ public class SecretServiceOSGiTest extends JavaOSGiTest {
         assertNotEquals(before, keyManager.getKeyState().keyId());
         // the provider leaves and comes back
         waitForAssert(() -> assertEquals(List.of("ENCRYPTED", "ENCRYPTED"), notifications));
+    }
+
+    @Test
+    public void usersOfALeaseAreNamedWhenItsValuesChange() {
+        AtomicInteger logins = new AtomicInteger();
+        registerService(new SecretProvider() {
+            @Override
+            public String getId() {
+                return "store";
+            }
+
+            @Override
+            public Set<SecretShape> getShapes() {
+                return Set.of(SecretShape.LOGIN);
+            }
+
+            @Override
+            public Set<SecretShape> getLeasedShapes() {
+                return Set.of(SecretShape.LOGIN);
+            }
+
+            @Override
+            public Optional<Secret> get(String name) {
+                int number = logins.incrementAndGet();
+                // the first login ends soon, the second one stays
+                return Optional.of(new Secret(
+                        Map.of("username", ("user" + number).toCharArray(), "password", ("pw" + number).toCharArray()),
+                        new SecretLease("lease" + number, Duration.ofSeconds(number == 1 ? 6 : 3600), false)));
+            }
+
+            @Override
+            public Collection<SecretInfo> list() {
+                return List.of();
+            }
+        }, SecretProvider.class.getName());
+        waitForAssert(() -> assertEquals(Set.of("store"), secretService.getSecretProviderIds()));
+        List<Set<String>> changes = new CopyOnWriteArrayList<>();
+        Consumer<Set<String>> valueListener = changes::add;
+        configurationResolver.addValueListener(valueListener);
+        try {
+            Configuration raw = new Configuration(
+                    Map.of("user", "${SECRET:db#username}", "password", "${SECRET:db#password}"));
+            assertEquals(Map.of("user", "user1", "password", "pw1"),
+                    configurationResolver.resolve(raw, TARGET).getProperties());
+
+            waitForAssert(() -> assertEquals(List.of(Set.of(TARGET)), changes), 30000, 100);
+
+            assertEquals(Map.of("user", "user2", "password", "pw2"),
+                    configurationResolver.resolve(raw, TARGET).getProperties());
+        } finally {
+            configurationResolver.removeValueListener(valueListener);
+            configurationResolver.release(TARGET);
+        }
     }
 }

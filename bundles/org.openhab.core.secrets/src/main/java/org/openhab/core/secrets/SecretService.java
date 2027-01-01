@@ -43,6 +43,13 @@ public interface SecretService {
     Map<String, Set<SecretShape>> getSecretShapes();
 
     /**
+     * Returns the shapes of secrets with a {@link SecretLease} that the registered secret providers support.
+     *
+     * @return the shapes by provider id. The set of a provider without leases is empty.
+     */
+    Map<String, Set<SecretShape>> getLeasedSecretShapes();
+
+    /**
      * @return the ids of the registered encryption providers
      */
     Set<String> getEncryptionProviderIds();

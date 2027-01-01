@@ -21,11 +21,12 @@ import org.eclipse.jdt.annotation.NonNullByDefault;
  *
  * @param provider the id of the secret provider
  * @param shapes <code>value</code>, <code>login</code>, <code>key-pair</code> or <code>fields</code>. Later versions
- *            can
- *            add shapes.
+ *            can add shapes.
+ * @param leasedShapes the shapes of secrets that the store ends after some time, and that openHAB renews. It is empty
+ *            if the store has no such secrets.
  *
  * @author Christopher Smith - Initial contribution
  */
 @NonNullByDefault
-public record SecretShapesDTO(String provider, List<String> shapes) {
+public record SecretShapesDTO(String provider, List<String> shapes, List<String> leasedShapes) {
 }

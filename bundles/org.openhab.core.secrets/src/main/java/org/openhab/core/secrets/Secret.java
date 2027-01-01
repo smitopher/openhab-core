@@ -20,11 +20,12 @@ import java.util.TreeMap;
 import java.util.TreeSet;
 
 import org.eclipse.jdt.annotation.NonNullByDefault;
+import org.eclipse.jdt.annotation.Nullable;
 
 /**
  * A secret from a {@link SecretProvider}: named fields with their values. Its {@link SecretShape} follows from the
- * names
- * of the fields.
+ * names of the fields. A secret that the store ends after some time also has a {@link SecretLease}, which does not
+ * change its shape.
  * <p>
  * A secret owns its values. {@link #close()} overwrites them, so use it in a <code>try</code> statement. The names of
  * the fields are not secret, and can appear in logs.
@@ -49,18 +50,30 @@ public final class Secret implements AutoCloseable {
 
     private final Map<String, char[]> fields;
     private final Set<String> fieldNames;
+    private final @Nullable SecretLease lease;
     private boolean closed;
+
+    /**
+     * Creates a secret without a lease.
+     *
+     * @param fields the values by field name. The secret takes over the arrays, so the caller must neither use nor
+     *            clear them.
+     */
+    public Secret(Map<String, char[]> fields) {
+        this(fields, null);
+    }
 
     /**
      * Creates a secret.
      *
      * @param fields the values by field name. The secret takes over the arrays, so the caller must neither use nor
-     *            clear
-     *            them.
+     *            clear them.
+     * @param lease the lease, or <code>null</code> if the store does not end the secret
      */
-    public Secret(Map<String, char[]> fields) {
+    public Secret(Map<String, char[]> fields, @Nullable SecretLease lease) {
         this.fields = new TreeMap<>(fields);
         this.fieldNames = Set.copyOf(this.fields.keySet());
+        this.lease = lease;
     }
 
     /**
@@ -96,6 +109,13 @@ public final class Secret implements AutoCloseable {
      */
     public Set<String> getFieldNames() {
         return fieldNames;
+    }
+
+    /**
+     * @return the lease, or an empty {@link Optional} if the store does not end the secret
+     */
+    public Optional<SecretLease> getLease() {
+        return Optional.ofNullable(lease);
     }
 
     /**

@@ -14,6 +14,7 @@ package org.openhab.core.secrets;
 
 import static org.junit.jupiter.api.Assertions.*;
 
+import java.time.Duration;
 import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
@@ -111,5 +112,22 @@ public class SecretTest {
     public void aCiphertextIsShortenedInALog() {
         assertEquals("vault:v1...", new Ciphertext("vault:v1:AbCdEf").toString());
         assertEquals("short", new Ciphertext("short").toString());
+    }
+
+    @Test
+    void aLeaseDoesNotChangeTheShape() {
+        SecretLease lease = new SecretLease("id", Duration.ofMinutes(1), true);
+        try (Secret secret = new Secret(Map.of("username", "iot".toCharArray(), "password", "s3cr3t".toCharArray()),
+                lease); Secret plain = Secret.of("s3cr3t".toCharArray())) {
+            assertEquals(SecretShape.LOGIN, secret.getShape());
+            assertEquals(Optional.of(lease), secret.getLease());
+            assertEquals(Optional.empty(), plain.getLease());
+        }
+    }
+
+    @Test
+    void anInvalidLeaseIsRefused() {
+        assertThrows(IllegalArgumentException.class, () -> new SecretLease("id", Duration.ofSeconds(-1), false));
+        assertThrows(IllegalArgumentException.class, () -> new SecretLease("", Duration.ofSeconds(1), true));
     }
 }

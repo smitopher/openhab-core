@@ -119,7 +119,10 @@ class SecretsConsoleCommandTest {
     void statusSaysWhatToDoNext() throws Exception {
         when(secretService.getSecretShapes())
                 .thenReturn(Map.of("openbao", Set.of(SecretShape.KEY_PAIR, SecretShape.VALUE)));
-        assertTrue(run("status").output().contains("Secrets store: openbao, shapes: value, key-pair"));
+        assertTrue(run("status").output().contains("Secrets store: openbao, shapes: value, key-pair\n"));
+        when(secretService.getLeasedSecretShapes()).thenReturn(Map.of("openbao", Set.of(SecretShape.LOGIN)));
+        assertTrue(run("status").output()
+                .contains("Secrets store: openbao, shapes: value, key-pair, with a lease: login\n"));
         assertTrue(run("status").output().contains("Key: none. The first"));
 
         LocalKey key = store.loadOrCreate();

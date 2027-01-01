@@ -17,7 +17,9 @@ import java.util.Arrays;
 import java.util.Comparator;
 import java.util.List;
 import java.util.Locale;
+import java.util.Map;
 import java.util.Map.Entry;
+import java.util.Set;
 import java.util.concurrent.CopyOnWriteArrayList;
 
 import org.eclipse.jdt.annotation.NonNullByDefault;
@@ -158,6 +160,7 @@ public class SecretsResource implements RESTResource {
             @ApiResponse(responseCode = "200", description = "OK", content = @Content(schema = @Schema(implementation = SecretsStatusDTO.class))) })
     public Response getStatus(@Context HttpServletRequest httpRequest) {
         PlatformSecureStorage storage = platformSecureStorage;
+        Map<String, Set<SecretShape>> leasedShapes = secretService.getLeasedSecretShapes();
         return Response
                 .ok(new SecretsStatusDTO(secretService.getSecretProviderIds().stream().sorted().toList(),
                         secretService.getDefaultSecretProviderId().orElse(null),
@@ -170,10 +173,14 @@ public class SecretsResource implements RESTResource {
                                 .sorted(Comparator.comparing(EncryptionKeyDTO::provider)).toList(),
                         UserConfirmation.isPrivateConnection(httpRequest), httpsPort > 0 ? httpsPort : null,
                         secretService.getSecretShapes().entrySet().stream().sorted(Entry.comparingByKey())
-                                .map(entry -> new SecretShapesDTO(entry.getKey(),
-                                        entry.getValue().stream().sorted().map(SecretShape::getId).toList()))
+                                .map(entry -> new SecretShapesDTO(entry.getKey(), shapeIds(entry.getValue()),
+                                        shapeIds(leasedShapes.getOrDefault(entry.getKey(), Set.of()))))
                                 .toList()))
                 .cacheControl(RESTConstants.CACHE_CONTROL).build();
+    }
+
+    private static List<String> shapeIds(Set<SecretShape> shapes) {
+        return shapes.stream().sorted().map(SecretShape::getId).toList();
     }
 
     @POST

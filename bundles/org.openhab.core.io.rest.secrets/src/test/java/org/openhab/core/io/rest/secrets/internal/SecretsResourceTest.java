@@ -98,8 +98,9 @@ public class SecretsResourceTest {
     @Test
     public void statusNamesTheProvidersAndTheBackend() {
         when(secretService.getSecretProviderIds()).thenReturn(Set.of("openbao"));
-        when(secretService.getSecretShapes())
-                .thenReturn(Map.of("openbao", Set.of(SecretShape.LOGIN, SecretShape.VALUE)));
+        when(secretService.getSecretShapes()).thenReturn(
+                Map.of("openbao", Set.of(SecretShape.LOGIN, SecretShape.VALUE), "file", Set.of(SecretShape.VALUE)));
+        when(secretService.getLeasedSecretShapes()).thenReturn(Map.of("openbao", Set.of(SecretShape.LOGIN)));
         when(secretService.getDefaultSecretProviderId()).thenReturn(Optional.of("openbao"));
         when(secretService.getEncryptionProviderIds()).thenReturn(Set.of("openbao", "openhab"));
         when(secretService.getDefaultEncryptionProviderId()).thenReturn(Optional.of("openhab"));
@@ -113,12 +114,17 @@ public class SecretsResourceTest {
         when(httpRequest.isSecure()).thenReturn(true);
         addKeyManager();
 
-        assertEquals(new SecretsStatusDTO(List.of("openbao"), "openbao", List.of("openbao", "openhab"), "openhab", true,
-                "software",
-                List.of(new PlatformHardwareDTO("secure-enclave", "ready", null, null),
-                        new PlatformHardwareDTO("usb-token", "needs-setup", "YubiKey", "container-pcscd")),
-                List.of(new EncryptionKeyDTO("openhab", "b5cf0504", true, true, null, null, true, false, "file", "w")),
-                true, 8443, List.of(new SecretShapesDTO("openbao", List.of("value", "login")))),
+        assertEquals(
+                new SecretsStatusDTO(List.of("openbao"), "openbao", List.of("openbao", "openhab"), "openhab", true,
+                        "software",
+                        List.of(new PlatformHardwareDTO("secure-enclave", "ready", null,
+                                null),
+                                new PlatformHardwareDTO("usb-token", "needs-setup", "YubiKey", "container-pcscd")),
+                        List.of(new EncryptionKeyDTO("openhab", "b5cf0504", true, true, null, null, true, false, "file",
+                                "w")),
+                        true, 8443,
+                        List.of(new SecretShapesDTO("file", List.of("value"), List.of()),
+                                new SecretShapesDTO("openbao", List.of("value", "login"), List.of("login")))),
                 resource.getStatus(httpRequest).getEntity());
     }
 

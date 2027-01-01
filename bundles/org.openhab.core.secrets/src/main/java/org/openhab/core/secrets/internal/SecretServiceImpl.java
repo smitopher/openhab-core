@@ -13,6 +13,7 @@
 package org.openhab.core.secrets.internal;
 
 import java.net.URI;
+import java.time.InstantSource;
 import java.util.Arrays;
 import java.util.Collection;
 import java.util.Locale;
@@ -23,11 +24,15 @@ import java.util.Optional;
 import java.util.Set;
 import java.util.TreeSet;
 import java.util.concurrent.CopyOnWriteArraySet;
+import java.util.concurrent.TimeUnit;
+import java.util.function.Consumer;
+import java.util.function.Function;
 import java.util.regex.Pattern;
 import java.util.stream.Collectors;
 
 import org.eclipse.jdt.annotation.NonNullByDefault;
 import org.eclipse.jdt.annotation.Nullable;
+import org.openhab.core.common.ThreadPoolManager;
 import org.openhab.core.config.core.ConfigOptionProvider;
 import org.openhab.core.config.core.ConfigurableService;
 import org.openhab.core.config.core.ParameterOption;
@@ -46,6 +51,7 @@ import org.openhab.core.secrets.internal.ProviderRegistrations.BindResult;
 import org.osgi.framework.Constants;
 import org.osgi.service.component.annotations.Activate;
 import org.osgi.service.component.annotations.Component;
+import org.osgi.service.component.annotations.Deactivate;
 import org.osgi.service.component.annotations.Modified;
 import org.osgi.service.component.annotations.Reference;
 import org.osgi.service.component.annotations.ReferenceCardinality;
@@ -81,6 +87,7 @@ public class SecretServiceImpl implements SecretService, ConfigOptionProvider {
     static final String ENCRYPTED_NAMESPACE = "ENCRYPTED";
 
     private static final Pattern PROVIDER_ID_PATTERN = Pattern.compile("[a-z0-9][a-z0-9_-]*");
+    private static final String THREAD_POOL_NAME = "secrets";
     private static final Pattern FIELD_PATTERN = Pattern.compile("[^#/]+");
 
     private final Logger logger = LoggerFactory.getLogger(SecretServiceImpl.class);
@@ -89,14 +96,31 @@ public class SecretServiceImpl implements SecretService, ConfigOptionProvider {
     private final ProviderRegistrations<EncryptionProvider> encryptionProviders = new ProviderRegistrations<>();
     private final Set<Runnable> secretListeners = new CopyOnWriteArraySet<>();
     private final Set<Runnable> encryptedListeners = new CopyOnWriteArraySet<>();
+    private final Set<Consumer<Set<String>>> valueListeners = new CopyOnWriteArraySet<>();
+    private final SecretLeases leases;
 
     private volatile @Nullable String configuredDefaultProvider;
     private volatile @Nullable String configuredDefaultEncryptionProvider;
     private volatile @Nullable String passwordEncryption;
 
+    public SecretServiceImpl() {
+        this((task, delay) -> ThreadPoolManager.getScheduledPool(THREAD_POOL_NAME).schedule(task, delay.toMillis(),
+                TimeUnit.MILLISECONDS), InstantSource.system());
+    }
+
+    SecretServiceImpl(SecretLeases.Scheduler scheduler, InstantSource clock) {
+        leases = new SecretLeases(secretProviders::get,
+                users -> valueListeners.forEach(listener -> listener.accept(users)), scheduler, clock);
+    }
+
     @Activate
     protected void activate(@Nullable Map<String, Object> config) {
         modified(config);
+    }
+
+    @Deactivate
+    protected void deactivate() {
+        leases.close();
     }
 
     @Modified
@@ -121,11 +145,22 @@ public class SecretServiceImpl implements SecretService, ConfigOptionProvider {
 
     @Reference(cardinality = ReferenceCardinality.MULTIPLE, policy = ReferencePolicy.DYNAMIC)
     protected void addSecretProvider(SecretProvider provider, Map<String, Object> properties) {
-        add(secretProviders, provider, provider.getId(), properties, "secret", secretListeners);
+        String id = provider.getId();
+        add(secretProviders, provider, id, properties, "secret", secretListeners);
+        refreshLeases(id);
     }
 
     protected void removeSecretProvider(SecretProvider provider, Map<String, Object> properties) {
         remove(secretProviders, properties, secretListeners);
+        // another provider with the same id can take over
+        refreshLeases(provider.getId());
+    }
+
+    private void refreshLeases(String providerId) {
+        SecretProvider active = secretProviders.get(providerId);
+        if (active != null) {
+            leases.providerAdded(active, providerId);
+        }
     }
 
     @Reference(cardinality = ReferenceCardinality.MULTIPLE, policy = ReferencePolicy.DYNAMIC)
@@ -177,6 +212,21 @@ public class SecretServiceImpl implements SecretService, ConfigOptionProvider {
         listenersFor(namespace).remove(listener);
     }
 
+    void addValueListener(Consumer<Set<String>> listener) {
+        valueListeners.add(listener);
+    }
+
+    void removeValueListener(Consumer<Set<String>> listener) {
+        valueListeners.remove(listener);
+    }
+
+    /**
+     * Ends the use of the secrets that were resolved for an entity.
+     */
+    void release(String targetUID) {
+        leases.release(targetUID);
+    }
+
     private Set<Runnable> listenersFor(String namespace) {
         return SECRET_NAMESPACE.equals(namespace) ? secretListeners : encryptedListeners;
     }
@@ -188,8 +238,17 @@ public class SecretServiceImpl implements SecretService, ConfigOptionProvider {
 
     @Override
     public Map<String, Set<SecretShape>> getSecretShapes() {
+        return shapes(SecretProvider::getShapes);
+    }
+
+    @Override
+    public Map<String, Set<SecretShape>> getLeasedSecretShapes() {
+        return shapes(SecretProvider::getLeasedShapes);
+    }
+
+    private Map<String, Set<SecretShape>> shapes(Function<SecretProvider, Set<SecretShape>> supported) {
         return secretProviders.getActive().entrySet().stream().collect(
-                Collectors.toUnmodifiableMap(Entry::getKey, entry -> Set.copyOf(entry.getValue().getShapes())));
+                Collectors.toUnmodifiableMap(Entry::getKey, entry -> Set.copyOf(supported.apply(entry.getValue()))));
     }
 
     @Override
@@ -286,7 +345,7 @@ public class SecretServiceImpl implements SecretService, ConfigOptionProvider {
         }
         Optional<Secret> found;
         try {
-            found = provider.get(name);
+            found = leases.get(provider, providerId, name, context.targetUID());
         } catch (SecretProviderException e) {
             logger.debug("Secret provider '{}' is not available: {}", providerId, e.getMessage());
             throw new VariableResolutionException(Reason.UNAVAILABLE, SECRET_NAMESPACE, expression, context);
